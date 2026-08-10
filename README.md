@@ -22,6 +22,7 @@
 - [Binding Sources](#binding-sources)
 - [Content-Type Automatic Detection](#contenttype-automatic-detection)
 - [Validation](#validation)
+- [Server-Sent Events (SSE)](#server-sent-events-sse)
 - [Gin Integration & Middleware](#gin-integration--middleware)
 - [Automatic Swagger/OpenAPI](#automatic-swaggeropenapi)
 - [Performance & Ecosystem](#performance--ecosystem)
@@ -34,6 +35,7 @@ Fluxo focuses on developer productivity: type‑safe generic handlers, automatic
 - **Type‑safe generic handlers**: `Handle` (automatic content-type detection)
 - **Automatic binding** from multiple sources: `json`, `query`, `path`, `form`, `multipart`
 - **Built‑in validation** via `go-playground/validator`
+- **Server‑Sent Events (SSE)** streaming with automatic client‑disconnect detection
 - **Automatic Swagger/OpenAPI** generation with `WithSwagger(title, version)`
 - **Full gin integration** - native gin.Context and middleware support
 - **Route groups** with shared middleware
@@ -126,6 +128,43 @@ app.POST("/upload", fluxo.Handle(func(ctx *gin.Context, req UploadReq) (UploadRe
 ## Validation
 - Use `validate:"..."` tags (e.g. `required`, `email`, `min`, `max`, `len`).
 - Validation errors return HTTP 400 with formatted messages.
+
+## Server-Sent Events (SSE)
+Push real-time updates over a persistent HTTP connection with `HandleSSE`. It
+performs the same automatic binding and validation as `Handle`, then upgrades
+the response to a `text/event-stream` that stays open until the handler returns
+or the client disconnects.
+
+```go
+type StreamRequest struct {
+    Topic string `form:"topic" validate:"required"` // Query parameter
+}
+
+func StreamHandler(ctx *fluxo.Context, req StreamRequest, stream *fluxo.SSEStream) error {
+    for i := 1; ; i++ {
+        select {
+        case <-stream.Done():
+            return nil // Client disconnected, stop cleanly
+        case <-time.After(time.Second):
+            if err := stream.Send("tick", gin.H{"topic": req.Topic, "count": i}); err != nil {
+                return err
+            }
+        }
+    }
+}
+
+app.GET("/events", fluxo.HandleSSE(StreamHandler))
+```
+
+- `stream.Send(event, data)` – encodes `data` as JSON and pushes an event.
+- `stream.SendRaw(event, raw)` – pushes a raw string; multi-line data is split into multiple `data:` fields.
+- `stream.Comment(text)` / `stream.Ping()` – keep-alive comments that clients ignore.
+- `stream.Done()` – closed when the client disconnects or the stream closes; `select` on it to stop long-running loops.
+- Errors returned after the stream is established are pushed as an `error` event instead of a JSON status response.
+
+```bash
+curl -N "http://localhost:8080/events?topic=news"
+```
 
 ## Gin Integration & Middleware
 Fluxo is built on top of **gin**, giving you access to gin's powerful ecosystem:
