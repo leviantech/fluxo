@@ -118,10 +118,14 @@ func NewSSEStream(ctx *Context) *SSEStream {
 
 	s := &SSEStream{ctx: ctx, done: make(chan struct{})}
 
-	// Close the stream when the client disconnects.
+	// Close the stream when the client disconnects. Snapshot the request
+	// context here: the goroutine must not read ctx.Request later, because
+	// gin returns the Context to its pool (and reuses it for the next
+	// request) as soon as ServeHTTP returns.
+	reqCtx := ctx.Request.Context()
 	go func() {
 		select {
-		case <-ctx.Request.Context().Done():
+		case <-reqCtx.Done():
 			s.Close()
 		case <-s.done:
 		}
