@@ -3,8 +3,10 @@
 package fluxo
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -177,5 +179,291 @@ func TestSSEStream_CloseIsIdempotent(t *testing.T) {
 	app.ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d", w.Code)
+	}
+}
+
+func TestHandleSSE_BodyBinding(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	type bodyReq struct {
+		Name string `form:"name" json:"name" validate:"required"`
+	}
+	app := New()
+	app.POST("/events", HandleSSE(func(ctx *Context, req bodyReq, stream *SSEStream) error {
+		return stream.Send("echo", gin.H{"name": req.Name})
+	}))
+
+	t.Run("form", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader("name=alice"))
+		r.Header.Set("Content-Type", gin.MIMEPOSTForm)
+		app.ServeHTTP(w, r)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d, want 200", w.Code)
+		}
+		if body := w.Body.String(); !strings.Contains(body, `"name":"alice"`) {
+			t.Errorf("expected echoed name in body:\n%s", body)
+		}
+	})
+
+	t.Run("multipart", func(t *testing.T) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if err := mw.WriteField("name", "carol"); err != nil {
+			t.Fatal(err)
+		}
+		mw.Close()
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/events", &buf)
+		r.Header.Set("Content-Type", mw.FormDataContentType())
+		app.ServeHTTP(w, r)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d, want 200", w.Code)
+		}
+		if body := w.Body.String(); !strings.Contains(body, `"name":"carol"`) {
+			t.Errorf("expected echoed name in body:\n%s", body)
+		}
+	})
+
+	t.Run("json", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{"name":"bob"}`))
+		r.Header.Set("Content-Type", gin.MIMEJSON)
+		app.ServeHTTP(w, r)
+
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d, want 200", w.Code)
+		}
+		if body := w.Body.String(); !strings.Contains(body, `"name":"bob"`) {
+			t.Errorf("expected echoed name in body:\n%s", body)
+		}
+	})
+}
+
+func TestHandleSSE_BodyBindingErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	type ageReq struct {
+		Age int `form:"age"`
+	}
+	app := New()
+	app.POST("/events", HandleSSE(func(ctx *Context, req ageReq, stream *SSEStream) error {
+		return nil
+	}))
+
+	t.Run("invalid json", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{`))
+		r.Header.Set("Content-Type", gin.MIMEJSON)
+		app.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("status=%d, want 400", w.Code)
+		}
+	})
+
+	t.Run("form binding failure", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader("age=not-a-number"))
+		r.Header.Set("Content-Type", gin.MIMEPOSTForm)
+		app.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("status=%d, want 400", w.Code)
+		}
+	})
+
+	t.Run("multipart binding failure", func(t *testing.T) {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		if err := mw.WriteField("age", "not-a-number"); err != nil {
+			t.Fatal(err)
+		}
+		mw.Close()
+
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/events", &buf)
+		r.Header.Set("Content-Type", mw.FormDataContentType())
+		app.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("status=%d, want 400", w.Code)
+		}
+	})
+}
+
+func TestHandleSSE_QueryBindingError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := New()
+
+	app.GET("/events", HandleSSE(func(ctx *Context, req sseEventReq, stream *SSEStream) error {
+		return nil
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/events?limit=not-a-number", nil)
+	r.Header.Set("X-API-Key", "secret")
+	app.ServeHTTP(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status=%d, want 400", w.Code)
+	}
+}
+
+func TestHandleSSE_UriBindingError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := New()
+
+	type roomReq struct {
+		Room int `uri:"room"`
+	}
+	app.GET("/rooms/:room/events", HandleSSE(func(ctx *Context, req roomReq, stream *SSEStream) error {
+		return nil
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/rooms/not-a-number/events", nil)
+	app.ServeHTTP(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status=%d, want 400", w.Code)
+	}
+}
+
+func TestHandleSSE_PointerRequestValidation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := New()
+
+	type ptrReq struct {
+		Name string `json:"name" validate:"required"`
+	}
+	app.POST("/events", HandleSSE(func(ctx *Context, req *ptrReq, stream *SSEStream) error {
+		return nil
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodPost, "/events", strings.NewReader(`{}`))
+	r.Header.Set("Content-Type", gin.MIMEJSON)
+	app.ServeHTTP(w, r)
+
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("status=%d, want 400", w.Code)
+	}
+}
+
+func TestHandleSSE_GenericErrorPushesEvent(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := New()
+
+	app.GET("/events", HandleSSE(func(ctx *Context, req struct{}, stream *SSEStream) error {
+		return errors.New("kaboom")
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/events", nil)
+	app.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d, want 200", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "event: error\n") || !strings.Contains(body, "Stream error: kaboom") {
+		t.Errorf("expected generic error event in body:\n%s", body)
+	}
+}
+
+func TestSSEStream_SendJSONEncodeError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := New()
+
+	app.GET("/events", HandleSSE(func(ctx *Context, req struct{}, stream *SSEStream) error {
+		return stream.Send("bad", make(chan int))
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/events", nil)
+	app.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d, want 200", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, "SSE encode failed") {
+		t.Errorf("expected encode error event in body:\n%s", body)
+	}
+}
+
+func TestSSEStream_CommentMultiline(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := New()
+
+	app.GET("/events", HandleSSE(func(ctx *Context, req struct{}, stream *SSEStream) error {
+		return stream.Comment("keep\nalive")
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/events", nil)
+	app.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	if body := w.Body.String(); !strings.Contains(body, ": keep\n: alive\n\n") {
+		t.Errorf("expected multiline comment in body:\n%s", body)
+	}
+}
+
+func TestSSEStream_SendEmptyEventAndCRLF(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	app := New()
+
+	app.GET("/events", HandleSSE(func(ctx *Context, req struct{}, stream *SSEStream) error {
+		return stream.SendRaw("", "a\r\nb")
+	}))
+
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/events", nil)
+	app.ServeHTTP(w, r)
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d", w.Code)
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "event:") {
+		t.Errorf("empty event name must not emit event line:\n%s", body)
+	}
+	if !strings.Contains(body, "data: a\ndata: b\n\n") {
+		t.Errorf("expected CRLF-split data lines in body:\n%s", body)
+	}
+}
+
+// failingWriter simulates a broken connection: every write fails.
+type failingWriter struct {
+	gin.ResponseWriter
+}
+
+func (f failingWriter) Write(data []byte) (int, error)     { return 0, errors.New("write failed") }
+func (f failingWriter) WriteString(s string) (int, error)  { return 0, errors.New("write failed") }
+
+func TestSSEStream_WriteErrors(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ginCtx.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	ginCtx.Writer = failingWriter{ginCtx.Writer}
+
+	s := NewSSEStream(&Context{Context: ginCtx})
+	defer s.Close()
+
+	if err := s.Comment("keepalive"); err == nil {
+		t.Error("Comment: want write error, got nil")
+	}
+	if err := s.Ping(); err == nil {
+		t.Error("Ping: want write error, got nil")
+	}
+	if err := s.Send("e", gin.H{"ok": true}); err == nil {
+		t.Error("Send: want write error, got nil")
+	}
+	if err := s.SendRaw("e", "payload"); err == nil {
+		t.Error("SendRaw: want write error, got nil")
 	}
 }
