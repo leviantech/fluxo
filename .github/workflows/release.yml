@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      module:
+        description: Module to release
+        type: choice
+        required: true
+        options:
+          - core
+          - agent
+          - mcp
+      bump:
+        description: Version bump; auto reads the commits since the module's latest tag
+        type: choice
+        default: auto
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+      version:
+        description: Exact version (vX.Y.Z) instead of a computed one; leave empty to compute it
+        type: string
+        required: false
+      core_version:
+        description: Core release a sub-module requires (vX.Y.Z); empty means the latest core tag
+        type: string
+        required: false
+      dry_run:
+        description: Rehearsal that computes, checks and writes the summary but pushes and publishes nothing; untick to publish
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Refuse a real release outside main
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "release: a release runs from main; use dry_run on other branches" >&2
+            exit 1
+          fi
+
+      - name: Compute the version
+        id: v
+        env:
+          MODULE: ${{ inputs.module }}
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          scripts/release/next-version.sh "$MODULE" "$BUMP" "$VERSION" > "$RUNNER_TEMP/version.txt"
+          cat "$RUNNER_TEMP/version.txt"
+          cat "$RUNNER_TEMP/version.txt" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ steps.v.outputs.dir }}/go.mod
+          cache-dependency-path: ${{ steps.v.outputs.dir }}/go.sum
+
+      - name: Vet and test
+        working-directory: ${{ steps.v.outputs.dir }}
+        run: |
+          go vet ./...
+          go test -race $(go list ./... | grep -v /examples)
+
+      - name: Require a released core
+        id: core
+        if: inputs.module != 'core'
+        env:
+          MODULE: ${{ inputs.module }}
+          CORE_VERSION: ${{ inputs.core_version }}
+          DIR: ${{ steps.v.outputs.dir }}
+        run: |
+          release_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          core="$CORE_VERSION"
+          if [ -z "$core" ]; then
+            core="$(git tag -l --sort=-v:refname 'v*' | grep -E "$release_re" | sed -n '1p' || true)"
+          fi
+          if ! [[ $core =~ $release_re ]]; then
+            echo "release: core version '$core' is not a release version of the form vX.Y.Z" >&2
+            exit 1
+          fi
+          if ! git rev-parse -q --verify "refs/tags/$core" > /dev/null; then
+            echo "release: core version $core is not an existing tag" >&2
+            exit 1
+          fi
+          echo "version=$core" >> "$GITHUB_OUTPUT"
+          core_path="$(awk '$1 == "module" { print $2; exit }' go.mod)"
+          (cd "$DIR" && go mod edit -require="$core_path@$core")
+          scripts/release/check-released-core.sh "$MODULE" "$core"
+
+      - name: Release notes and summary
+        env:
+          MODULE: ${{ inputs.module }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PREVIOUS_TAG: ${{ steps.v.outputs.previous_tag }}
+          VERSION: ${{ steps.v.outputs.version }}
+          TAG: ${{ steps.v.outputs.tag }}
+          BUMP: ${{ steps.v.outputs.bump }}
+          REASON: ${{ steps.v.outputs.reason }}
+          CORE_VERSION: ${{ steps.core.outputs.version }}
+        run: |
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            scripts/release/notes.sh "$MODULE" "$PREVIOUS_TAG" "$VERSION" "$CORE_VERSION" > "$RUNNER_TEMP/notes.md"
+          {
+            echo "## Release $TAG"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Module | $MODULE |"
+            echo "| Previous tag | ${PREVIOUS_TAG:-none} |"
+            echo "| New tag | $TAG |"
+            echo "| Bump | $BUMP |"
+            echo "| Reason | $REASON |"
+            echo "| Core requirement | ${CORE_VERSION:-not applicable} |"
+            echo "| Dry run | $DRY_RUN |"
+            echo
+            cat "$RUNNER_TEMP/notes.md"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit, tag and push
+        id: push
+        if: ${{ !inputs.dry_run }}
+        env:
+          MODULE: ${{ inputs.module }}
+          TAG: ${{ steps.v.outputs.tag }}
+          DIR: ${{ steps.v.outputs.dir }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          # Only a sub-module's go.mod may have changed; for core (DIR is .)
+          # nothing may have.
+          changes="$(git status --porcelain --untracked-files=no)"
+          unexpected="$(grep -vxF -- " M $DIR/go.mod" <<<"$changes" || true)"
+          if [ -n "$unexpected" ]; then
+            echo "release: unexpected changes in the working tree:" >&2
+            printf '%s\n' "$unexpected" >&2
+            exit 1
+          fi
+          if ! git diff --quiet -- "$DIR/go.mod"; then
+            git commit -m "chore($MODULE): release $TAG" -- "$DIR/go.mod"
+            echo "committed=true" >> "$GITHUB_OUTPUT"
+          fi
+          git tag -a "$TAG" -m "$TAG"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
+
+      - name: Create the GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MODULE: ${{ inputs.module }}
+          TAG: ${{ steps.v.outputs.tag }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          case "$MODULE" in
+            core) title="Fluxo $VERSION"; latest="--latest" ;;
+            agent) title="fluxoagent $VERSION"; latest="--latest=false" ;;
+            mcp) title="fluxomcp $VERSION"; latest="--latest=false" ;;
+            *) echo "release: unknown module '$MODULE'" >&2; exit 1 ;;
+          esac
+          gh release create "$TAG" --verify-tag --title "$title" --notes-file "$RUNNER_TEMP/notes.md" "$latest"
+
+      # The next two steps run whenever the push succeeded, even if creating
+      # the GitHub release failed; the job still ends red if any step failed.
+      - name: Run CI on the release commit
+        if: ${{ !cancelled() && !inputs.dry_run && steps.push.outcome == 'success' && steps.push.outputs.committed == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run go.yml --ref main
+
+      - name: Check that a consumer can fetch and build the release
+        if: ${{ !cancelled() && !inputs.dry_run && steps.push.outcome == 'success' }}
+        env:
+          MODULE: ${{ inputs.module }}
+          MODULE_PATH: ${{ steps.v.outputs.module_path }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          imports=("$MODULE_PATH")
+          if [ "$MODULE" = core ] && [ -d rag ]; then
+            imports+=("$MODULE_PATH/rag")
+          fi
+          scripts/release/consumer-check.sh "$MODULE_PATH" "$VERSION" "${imports[@]}"

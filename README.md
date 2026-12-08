@@ -724,3 +724,5 @@ Built on **gin** - one of the fastest Go web frameworks:
 
 ## License
 MIT — see `LICENSE`.
+
+Maintainers: releases are made with the Release workflow, see [`RELEASING.md`](RELEASING.md).
