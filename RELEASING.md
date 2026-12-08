@@ -44,16 +44,13 @@ module, previous and new tag, bump, reason, core requirement and the release
 notes. Then run again with `dry_run` unticked to publish. A dry run works from
 any branch; a real release runs only from `main`.
 
-## The first release
+## Core changes needed by a sub-module
 
-1. Release `core` first. The latest core tag, `v0.3.0`, predates `Define`
-   and `rag`, which `agent` and `mcp` use.
-2. Then release `agent` and `mcp`, each requiring a released core that
-   contains what it uses (leave `core_version` empty to take the release made
-   in step 1). The run checks this and stops if the module does not build and
-   pass its tests against that core, or needs a newer core than that one.
-3. Afterwards, update by hand the "no release yet" install notes in
-   `README.md`, `agent/README.md`, `mcp/README.md` and `rag/README.md`.
+When `agent` or `mcp` uses something not yet in a core release, release
+`core` first, then the sub-module, leaving `core_version` empty so that it
+requires the core release just made. The run stops if the module does not
+build and pass its tests against that core, or needs a newer core than that
+one.
 
 ## What a run does
 
@@ -117,7 +114,7 @@ publishing a duplicate version; but finish the run by hand instead:
 
 If the version is broken, fix it and release a newer patch version; for a
 version that must not be used, add a `retract` directive to the module's
-`go.mod` in that release, for example `retract v0.4.0 // broken build`.
+`go.mod` in that release, for example `retract vX.Y.Z // broken build`.
 
 ## Requirements
 

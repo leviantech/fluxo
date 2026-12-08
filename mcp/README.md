@@ -38,18 +38,8 @@ go get github.com/leviantech/fluxo/mcp
 It brings in the core module, `github.com/leviantech/fluxo`, and the MCP SDK.
 The package name is `fluxomcp`.
 
-`go get` needs a published version of this module: a tag `mcp/vX.Y.Z` whose
-`go.mod` requires a Fluxo core release that includes `fluxo.Define` (a release
-later than v0.3.0). To try the module from source before such a version
-exists, clone the repository, add `replace` directives pointing at the checkout
-to your `go.mod`, and run `go mod tidy`:
-
-```text
-replace (
-    github.com/leviantech/fluxo => /path/to/fluxo
-    github.com/leviantech/fluxo/mcp => /path/to/fluxo/mcp
-)
-```
+Versions of this module are tagged `mcp/vX.Y.Z`. The first, v0.1.0, requires
+core v0.4.0, the first core release that includes `fluxo.Define`.
 
 Once the module is in your `go.mod`, a program that also imports MCP SDK
 packages directly, such as the SDK's `auth` package in

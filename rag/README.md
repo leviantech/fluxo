@@ -36,14 +36,8 @@ adds no dependency to it. The package name is `fluxorag`:
 import fluxorag "github.com/leviantech/fluxo/rag"
 ```
 
-`go get github.com/leviantech/fluxo` brings it in once a core release includes
-it: a release later than v0.3.0, which does not exist yet. To try the package
-from source before then, clone the repository, add a `replace` directive
-pointing at the checkout to your `go.mod`, and run `go mod tidy`:
-
-```text
-replace github.com/leviantech/fluxo => /path/to/fluxo
-```
+Core releases include it from v0.4.0, so `go get github.com/leviantech/fluxo`
+brings it in.
 
 To give the function to an agent or an MCP server you also need the
 [`agent`](../agent/README.md#install) or [`mcp`](../mcp/README.md#install)

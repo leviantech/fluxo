@@ -206,7 +206,7 @@ its API may still change, in particular when ADK's does.
 go get github.com/leviantech/fluxo/agent
 ```
 
-The full guide is the module's own [README](agent/README.md); its [Install](agent/README.md#install) section says what `go get` needs and how to try the module from source.
+The full guide is the module's own [README](agent/README.md); its [Install](agent/README.md#install) section says which core release it requires and how to keep the ADK version in step.
 
 `ToolOf` turns a function into a tool, `New` builds the agent, and `Chat` serves
 it. The same `getWeather` stays a REST endpoint:
@@ -468,7 +468,7 @@ is at v0: its API may still change, in particular when the MCP SDK's does.
 go get github.com/leviantech/fluxo/mcp
 ```
 
-The full guide is the module's own [README](mcp/README.md); its [Install](mcp/README.md#install) section says what `go get` needs and how to try the module from source.
+The full guide is the module's own [README](mcp/README.md); its [Install](mcp/README.md#install) section says which core release it requires and how to keep the MCP SDK version in step.
 
 `NewServer` creates the server, `Add` registers a function, and `Mount` serves
 it over streamable HTTP next to the REST routes. With `getWeather` from above:
@@ -529,11 +529,11 @@ See [`mcp/examples/server`](mcp/examples/server/main.go) for a runnable version.
 ## Retrieval (`fluxorag`)
 The retrieval pipeline of an application (ingestion, chunking, embeddings, the
 vector store) stays the application's own. Package `fluxorag`, part of the core
-module (`import fluxorag "github.com/leviantech/fluxo/rag"`; not yet in a
-tagged release, the latest being v0.3.0), only connects that existing search to
-an agent: implement `Retrieve` over your store, and `Define` makes it an agent
-tool, an MCP tool and a REST endpoint. Retrieval is a tool the model decides to
-call, not a search run on every message.
+module from v0.4.0 (`import fluxorag "github.com/leviantech/fluxo/rag"`), only
+connects that existing search to an agent: implement `Retrieve` over your
+store, and `Define` makes it an agent tool, an MCP tool and a REST endpoint.
+Retrieval is a tool the model decides to call, not a search run on every
+message.
 
 ```go
 search := fluxorag.Define("search_docs", "Search the product documentation",
