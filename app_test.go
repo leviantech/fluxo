@@ -1,8 +1,11 @@
 package fluxo
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -115,4 +118,79 @@ func TestApp_DuplicateReqType(t *testing.T) {
 
 	// This should trigger the "found" logic in captureHandlerInfo
 	// We don't need to check anything specific, just ensure it doesn't panic and covers the lines
+}
+
+// Protects: the exact path, its trailing-slash form and sub-paths reach h unchanged for any method; a sibling prefix does not.
+func TestMount_ServesPathAndSubpathsForAllMethods(t *testing.T) {
+	for _, mountAt := range []string{"/mcp", "/mcp/"} {
+		var seen []string
+		app := New()
+		app.Mount(mountAt, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = append(seen, r.Method+" "+r.URL.Path)
+		}))
+		for _, rq := range []string{"GET /mcp", "POST /mcp", "GET /mcp/", "DELETE /mcp/a/b"} {
+			m, p, _ := strings.Cut(rq, " ")
+			w := httptest.NewRecorder()
+			app.ServeHTTP(w, httptest.NewRequest(m, p, nil))
+			if w.Code != 200 {
+				t.Fatalf("mount %q, %s: status %d", mountAt, rq, w.Code)
+			}
+		}
+		if want := []string{"GET /mcp", "POST /mcp", "GET /mcp/", "DELETE /mcp/a/b"}; !reflect.DeepEqual(seen, want) {
+			t.Fatalf("mount %q: handler saw %v", mountAt, seen)
+		}
+		w := httptest.NewRecorder()
+		app.ServeHTTP(w, httptest.NewRequest("GET", "/mcpx", nil))
+		if w.Code != 404 {
+			t.Fatalf("mount %q: /mcpx gave %d", mountAt, w.Code)
+		}
+	}
+}
+
+func TestMount_MiddlewareRunsFirst(t *testing.T) {
+	called := false
+	app := New()
+	app.Mount("/mcp",
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }),
+		func(c *gin.Context) { c.AbortWithStatus(http.StatusUnauthorized) })
+	w := httptest.NewRecorder()
+	app.ServeHTTP(w, httptest.NewRequest("POST", "/mcp", nil))
+	if w.Code != 401 || called {
+		t.Fatalf("status %d, handler called %v", w.Code, called)
+	}
+}
+
+// Protects: a middleware that calls c.Next lets the request through to the
+// mounted handler, with what the middleware put on the request context.
+func TestMount_PassingMiddlewareReachesHandler(t *testing.T) {
+	type mountKey struct{}
+	var got any
+	app := New()
+	app.Mount("/mcp",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got = r.Context().Value(mountKey{})
+			w.WriteHeader(http.StatusAccepted)
+		}),
+		func(c *gin.Context) {
+			(&Context{Context: c}).SetContextValue(mountKey{}, "from-middleware")
+			c.Next()
+		})
+	w := httptest.NewRecorder()
+	app.ServeHTTP(w, httptest.NewRequest("POST", "/mcp/sub", nil))
+	if w.Code != http.StatusAccepted || got != "from-middleware" {
+		t.Fatalf("status %d, handler saw %v", w.Code, got)
+	}
+}
+
+func TestMount_RejectsRootAndRelativePaths(t *testing.T) {
+	for _, p := range []string{"", "/", "mcp"} {
+		func() {
+			defer func() {
+				if msg := fmt.Sprint(recover()); !strings.HasPrefix(msg, "fluxo: Mount") {
+					t.Fatalf("path %q: recovered %q", p, msg)
+				}
+			}()
+			New().Mount(p, http.NotFoundHandler())
+		}()
+	}
 }

@@ -302,18 +302,31 @@ func contains(slice []string, item string) bool {
 }
 
 func (sg *SwaggerGenerator) AddEndpoint(method, path string, requestTypes []reflect.Type, responseType reflect.Type, contentType string) {
+	var success Response
+	if responseType == sseResponseType {
+		success = Response{
+			Description: "Event stream",
+			Content: map[string]MediaType{
+				"text/event-stream": {
+					Schema: Schema{Type: "string"},
+				},
+			},
+		}
+	} else {
+		success = Response{
+			Description: "Success",
+			Content: map[string]MediaType{
+				"application/json": {
+					Schema: sg.generateSchema(responseType),
+				},
+			},
+		}
+	}
 
 	operation := &Operation{
 		Summary: fmt.Sprintf("%s %s", method, path),
 		Responses: map[string]Response{
-			"200": {
-				Description: "Success",
-				Content: map[string]MediaType{
-					"application/json": {
-						Schema: sg.generateSchema(responseType),
-					},
-				},
-			},
+			"200": success,
 			"400": {
 				Description: "Bad Request",
 				Content: map[string]MediaType{
