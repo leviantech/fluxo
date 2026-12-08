@@ -4,7 +4,7 @@ go 1.25.12
 
 require (
 	github.com/gin-gonic/gin v1.12.0
-	github.com/leviantech/fluxo v0.0.0
+	github.com/leviantech/fluxo v0.4.0
 	github.com/modelcontextprotocol/go-sdk v1.7.0
 )
 
