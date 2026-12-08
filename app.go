@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 )
@@ -97,6 +98,30 @@ func (a *App) Use(middleware ...gin.HandlerFunc) {
 // Group creates a route group with optional middleware
 func (a *App) Group(path string, middleware ...gin.HandlerFunc) *gin.RouterGroup {
 	return a.router.Group(path, middleware...)
+}
+
+// Mount serves h for every standard HTTP method (those of gin's Any) on path
+// and on every path below it, after middleware. path must start with "/"; a
+// trailing "/" is trimmed, so "/mcp" and "/mcp/" mount the same prefix.
+// Mounting at the root ("/" or "") panics. A route already registered on path
+// or below it, or registered there after Mount, conflicts with the mount, and
+// Gin panics as it does for any conflicting route.
+// The request reaches h unchanged: the prefix is not stripped from
+// r.URL.Path (wrap h in http.StripPrefix for that). Mounted routes are not
+// added to the OpenAPI document.
+func (a *App) Mount(path string, h http.Handler, middleware ...gin.HandlerFunc) {
+	if !strings.HasPrefix(path, "/") && path != "" {
+		panic(fmt.Sprintf("fluxo: Mount path %q must start with \"/\"", path))
+	}
+	path = strings.TrimRight(path, "/")
+	if path == "" {
+		panic("fluxo: Mount cannot mount at the root path")
+	}
+	handlers := make([]gin.HandlerFunc, 0, len(middleware)+1)
+	handlers = append(handlers, middleware...)
+	handlers = append(handlers, gin.WrapH(h))
+	a.router.Any(path, handlers...)
+	a.router.Any(path+"/*mountpath", handlers...)
 }
 
 func (a *App) Start(addr string) error {

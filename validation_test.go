@@ -21,12 +21,12 @@ func TestValidateStruct(t *testing.T) {
 	ctx, _ := gin.CreateTestContext(w)
 	ctx.Request = req
 
-	err := validateStruct(ctx, &vt{Email: "bad", Age: 10})
+	err := validateLang(&vt{Email: "bad", Age: 10}, ctx.GetHeader("Accept-Language"))
 	if err == nil {
 		t.Fatalf("expected error")
 	}
 
-	if err2 := validateStruct(ctx, &vt{Email: "a@b.com", Age: 25}); err2 != nil {
+	if err2 := validateLang(&vt{Email: "a@b.com", Age: 25}, ctx.GetHeader("Accept-Language")); err2 != nil {
 		t.Fatalf("unexpected %v", err2)
 	}
 }
@@ -44,7 +44,7 @@ func TestRegisterTranslation(t *testing.T) {
 		Name string `validate:"required"`
 	}
 
-	err := validateStruct(ctx, &req{})
+	err := validateLang(&req{}, ctx.GetHeader("Accept-Language"))
 	if err == nil {
 		t.Fatalf("expected error")
 	}
@@ -66,13 +66,13 @@ func TestValidationMessages(t *testing.T) {
 		Len      string `validate:"len=3"`
 	}
 
-	err := validateStruct(ctx, &allTags{
+	err := validateLang(&allTags{
 		Numeric:  "abc",
 		Alpha:    "123",
 		Alphanum: "!@#",
 		Max:      "abcd",
 		Len:      "ab",
-	})
+	}, ctx.GetHeader("Accept-Language"))
 
 	if err == nil {
 		t.Fatalf("expected error")
@@ -88,7 +88,7 @@ func TestValidation_EdgeCases(t *testing.T) {
 		type unknownTag struct {
 			Name string `validate:"url"`
 		}
-		err := validateStruct(ctx, &unknownTag{Name: "not-a-url"})
+		err := validateLang(&unknownTag{Name: "not-a-url"}, ctx.GetHeader("Accept-Language"))
 		if err == nil {
 			t.Fatal("expected error")
 		}
@@ -102,7 +102,7 @@ func TestValidation_EdgeCases(t *testing.T) {
 		type minTag struct {
 			Age int `validate:"min=18"`
 		}
-		err := validateStruct(ctx, &minTag{Age: 10})
+		err := validateLang(&minTag{Age: 10}, ctx.GetHeader("Accept-Language"))
 		if err == nil {
 			t.Fatal("expected error")
 		}

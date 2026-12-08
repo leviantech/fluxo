@@ -2,6 +2,7 @@ package fluxo
 
 import (
     "encoding/json"
+    "fmt"
     "net/http"
     "net/http/httptest"
     "reflect"
@@ -284,4 +285,116 @@ func TestSwagger_Schema_EdgeCases(t *testing.T) {
 			t.Errorf("expected path param, got %s", params[0].In)
 		}
 	})
+}
+
+// fetchOpenAPISpec serves /openapi.json from app and decodes it.
+func fetchOpenAPISpec(t *testing.T, app *App) map[string]any {
+	t.Helper()
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
+	app.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	var spec map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &spec); err != nil {
+		t.Fatalf("spec is not JSON: %v", err)
+	}
+	return spec
+}
+
+// dig walks nested map[string]any values along keys and returns nil when a
+// key is missing or a value on the way is not a map.
+func dig(v any, keys ...string) any {
+	for _, k := range keys {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		v = m[k]
+	}
+	return v
+}
+
+type sseQ struct {
+	Topic string `form:"topic" validate:"required"`
+}
+type sseHdr struct {
+	Token string `header:"X-Token"`
+}
+
+func TestSwagger_SSERouteIsAnEventStream(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.GET("/events", HandleSSE(func(*Context, sseQ, *SSEStream) error { return nil }))
+	spec := fetchOpenAPISpec(t, app)
+	content, _ := dig(spec, "paths", "/events", "get", "responses", "200", "content").(map[string]any)
+	if _, ok := content["text/event-stream"]; !ok || len(content) != 1 {
+		t.Fatalf("200 content: %v", content)
+	}
+	if !strings.Contains(fmt.Sprint(dig(spec, "paths", "/events", "get", "parameters")), "topic") {
+		t.Fatal("query parameter topic missing")
+	}
+}
+
+// A typed Middleware before HandleSSE contributes its parameters without
+// turning the route's 200 response back into JSON.
+func TestSwagger_SSERouteWithTypedMiddleware(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.GET("/events",
+		Middleware(func(*Context, sseHdr) error { return nil }),
+		HandleSSE(func(*Context, sseQ, *SSEStream) error { return nil }))
+	spec := fetchOpenAPISpec(t, app)
+	params := fmt.Sprint(dig(spec, "paths", "/events", "get", "parameters"))
+	if !strings.Contains(params, "X-Token") || !strings.Contains(params, "topic") {
+		t.Fatalf("parameters: %s", params)
+	}
+	content, _ := dig(spec, "paths", "/events", "get", "responses", "200", "content").(map[string]any)
+	if _, ok := content["text/event-stream"]; !ok {
+		t.Fatalf("200 content: %v", content)
+	}
+}
+
+func TestSwagger_JSONRouteStaysJSON(t *testing.T) {
+	type itemRes struct {
+		ID string `json:"id"`
+	}
+	app := New().WithSwagger("t", "1")
+	app.GET("/events", HandleSSE(func(*Context, sseQ, *SSEStream) error { return nil }))
+	app.GET("/items", Handle(func(*Context, sseQ) (itemRes, error) { return itemRes{}, nil }))
+	spec := fetchOpenAPISpec(t, app)
+
+	content, _ := dig(spec, "paths", "/items", "get", "responses", "200", "content").(map[string]any)
+	if _, ok := content["application/json"]; !ok {
+		t.Fatalf("JSON route 200 content lacks application/json: %v", content)
+	}
+	if _, ok := content["text/event-stream"]; ok {
+		t.Fatalf("JSON route 200 content has text/event-stream: %v", content)
+	}
+	if got := dig(content, "application/json", "schema", "properties", "id", "type"); got != "string" {
+		t.Fatalf("JSON route 200 schema id type = %v, want string", got)
+	}
+
+	sse, _ := dig(spec, "paths", "/events", "get", "responses", "200", "content").(map[string]any)
+	if _, ok := sse["text/event-stream"]; !ok {
+		t.Fatalf("SSE route in the same app lost text/event-stream: %v", sse)
+	}
+}
+
+// The SSE marker type must not leak into components.schemas, and the event
+// stream response carries its own description and a string schema.
+func TestSwagger_SSERouteResponseShape(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.GET("/events", HandleSSE(func(*Context, sseQ, *SSEStream) error { return nil }))
+	spec := fetchOpenAPISpec(t, app)
+
+	schemas, _ := dig(spec, "components", "schemas").(map[string]any)
+	if _, ok := schemas["sseResponse"]; ok {
+		t.Fatalf("components.schemas has sseResponse: %v", schemas)
+	}
+	if got := dig(spec, "paths", "/events", "get", "responses", "200", "description"); got != "Event stream" {
+		t.Fatalf("200 description = %v, want Event stream", got)
+	}
+	if got := dig(spec, "paths", "/events", "get", "responses", "200", "content", "text/event-stream", "schema", "type"); got != "string" {
+		t.Fatalf("200 text/event-stream schema type = %v, want string", got)
+	}
 }

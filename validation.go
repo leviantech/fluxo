@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
 )
 
@@ -92,9 +91,8 @@ func formatValidationError(e validator.FieldError, lang string) string {
 	return defaultValidationMessage(e)
 }
 
-// validateStruct validates a struct using ctx to determine language.
-func validateStruct(ctx *gin.Context, s interface{}) error {
-	lang := ctx.GetHeader("Accept-Language")
+// validateLang validates a struct, formatting messages in lang ("en" when empty).
+func validateLang(s any, lang string) error {
 	if lang == "" {
 		lang = "en"
 	}

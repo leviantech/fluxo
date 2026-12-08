@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -466,4 +467,58 @@ func TestSSEStream_WriteErrors(t *testing.T) {
 	if err := s.SendRaw("e", "payload"); err == nil {
 		t.Error("SendRaw: want write error, got nil")
 	}
+}
+
+// The stream's disconnect watcher must not read the pooled *gin.Context:
+// gin hands that context to the next request once the handler returns, and a
+// handler may replace its Request (SetContextValue) while the stream is open.
+// Run with -race.
+func TestSSEStream_WatcherDoesNotReadThePooledContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	type tenantKey struct{}
+
+	// get makes n requests, one after the other, and checks each body.
+	get := func(t *testing.T, app *App, n int, want string) {
+		t.Helper()
+		srv := httptest.NewServer(app)
+		defer srv.Close()
+		for i := 0; i < n; i++ {
+			res, err := http.Get(srv.URL + "/events")
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(body) != want {
+				t.Fatalf("request %d: body %q, want %q", i, body, want)
+			}
+		}
+	}
+
+	// The race detector sees a late read of the pooled context only when the
+	// watcher's read is still in its history at the next request, so this
+	// case needs many requests; the SetContextValue case races every time.
+	t.Run("sequential requests on one engine", func(t *testing.T) {
+		app := New()
+		app.GET("/events", HandleSSE(func(ctx *Context, req struct{}, stream *SSEStream) error {
+			return stream.Send("open", gin.H{})
+		}))
+		get(t, app, 1000, "event: open\ndata: {}\n\n")
+	})
+
+	t.Run("SetContextValue after the stream is open", func(t *testing.T) {
+		app := New()
+		app.GET("/events", HandleSSE(func(ctx *Context, req struct{}, stream *SSEStream) error {
+			if err := stream.Send("open", gin.H{}); err != nil {
+				return err
+			}
+			ctx.SetContextValue(tenantKey{}, "t1")
+			tenant, _ := ctx.Request.Context().Value(tenantKey{}).(string)
+			return stream.Send("tenant", gin.H{"tenant": tenant})
+		}))
+		get(t, app, 5, "event: open\ndata: {}\n\nevent: tenant\ndata: {\"tenant\":\"t1\"}\n\n")
+	})
 }
