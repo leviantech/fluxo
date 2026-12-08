@@ -4,7 +4,7 @@ go 1.26.6
 
 require (
 	github.com/gin-gonic/gin v1.12.0
-	github.com/leviantech/fluxo v0.0.0
+	github.com/leviantech/fluxo v0.4.0
 	google.golang.org/adk/v2 v2.3.0
 	google.golang.org/genai v1.69.0
 )
