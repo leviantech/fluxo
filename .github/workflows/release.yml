@@ -12,14 +12,12 @@ on:
           - agent
           - mcp
       bump:
-        description: Version bump; auto reads the commits since the module's latest tag
+        description: 'Version bump: patch for fixes, minor for new features; for anything else fill in version'
         type: choice
-        default: auto
+        required: true
         options:
-          - auto
           - patch
           - minor
-          - major
       version:
         description: Exact version (vX.Y.Z) instead of a computed one; leave empty to compute it
         type: string

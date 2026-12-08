@@ -16,18 +16,14 @@ are made by the Release workflow; do not push release tags by hand.
 Open Actions → Release → Run workflow, choose `main`, and fill in:
 
 - `module`: `core`, `agent` or `mcp`.
-- `bump`: `auto` (the default) reads the commits since the module's latest
-  tag that touch its files (for core, everything outside `agent/` and `mcp/`;
-  merge commits are left out). A breaking change (a subject such as `feat!:`,
-  or a body line starting `BREAKING CHANGE:`) gives a minor bump while the
-  major version is 0; otherwise a `feat` commit gives a minor bump and
-  anything else a patch. With no commits the run stops: there is nothing to
-  release. `patch` and `minor` force that bump, even with no commits (but not
-  on a commit that is already released); `major`
-  goes from v0 to `v1.0.0`. Override `auto` when the commit subjects do not
-  describe the change. A module with no release tag yet gets `v0.1.0` unless `version` is set.
-- `version`: an exact `vX.Y.Z`, used instead of the computed one. It must be
-  greater than the latest tag, not exist yet, and have major version 0 or 1.
+- `bump`: `patch` (preselected) for fixes, `minor` for new features. You
+  choose it; the workflow does not read it from the commit messages. The new
+  version is the module's latest tag with that part raised. A module with no
+  release tag yet gets `v0.1.0` whichever bump you choose, unless `version`
+  is set.
+- `version`: an exact `vX.Y.Z`, used instead of `bump`, for any other step
+  such as the one to `v1.0.0`. It must be greater than the latest tag, not
+  exist yet, and have major version 0 or 1.
 - `core_version`: sub-modules only. The core release the module will require;
   empty means the latest core tag.
 - `dry_run`: ticked by default, which makes the run a rehearsal: it computes
@@ -36,8 +32,12 @@ Open Actions → Release → Run workflow, choose `main`, and fill in:
   this one deliberate step.
 
 Major versions 2 and above need a new module path ending in `/v2`, which the
-workflow does not do: it fails on a breaking change or a `major` bump once a
-module is at v1.
+workflow does not do: it refuses a `version` of `v2.0.0` or higher.
+
+To help decide between `patch` and `minor`, you can ask the script locally
+what the commits suggest: `scripts/release/next-version.sh <module> auto`. A
+`feat` commit touching the module since its latest tag suggests minor,
+otherwise patch; the script only reads the repository.
 
 Run the default rehearsal first and read the run summary: it shows the
 module, previous and new tag, bump, reason, core requirement and the release
