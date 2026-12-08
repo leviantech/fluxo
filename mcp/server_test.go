@@ -173,6 +173,45 @@ func TestAdd_FunctionErrorIsAToolError(t *testing.T) {
 	}
 }
 
+// quotaError is a typed error a function may return wrapped.
+type quotaError struct{ tenant string }
+
+func (e *quotaError) Error() string { return "quota exceeded for " + e.tenant }
+
+// Protects: the tool error the SDK records keeps the function's error
+// reachable with errors.Is and errors.As (here from a server middleware
+// reading CallToolResult.GetError), while the client sees its text.
+func TestAdd_ToolErrorKeepsTheFunctionErrorReachable(t *testing.T) {
+	cause := &quotaError{tenant: "acme"}
+	srv := NewServer("catalog", "1.0.0")
+	Add(srv, fluxo.Define("find_city", "Finds a city",
+		func(context.Context, struct{}) (wOut, error) { return wOut{}, fmt.Errorf("lookup: %w", cause) }))
+	seen := make(chan error, 1)
+	srv.SDK().AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if r, ok := res.(*mcp.CallToolResult); ok {
+				seen <- r.GetError()
+			}
+			return res, err
+		}
+	})
+	res, err := connect(t, srv).CallTool(context.Background(), &mcp.CallToolParams{Name: "find_city"})
+	if err != nil || !res.IsError || textOf(res) != "lookup: quota exceeded for acme" {
+		t.Fatalf("%v %+v text=%q", err, res, textOf(res))
+	}
+	var got error
+	select {
+	case got = <-seen:
+	default:
+		t.Fatal("the middleware saw no tool result")
+	}
+	var qe *quotaError
+	if !errors.Is(got, cause) || !errors.As(got, &qe) || qe != cause {
+		t.Fatalf("middleware saw %#v", got)
+	}
+}
+
 func TestSDK_ReturnsTheUnderlyingServer(t *testing.T) {
 	if NewServer("catalog", "1.0.0").SDK() == nil {
 		t.Fatal("nil SDK server")

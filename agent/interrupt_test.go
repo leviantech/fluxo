@@ -6,8 +6,10 @@ package fluxoagent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/leviantech/fluxo"
@@ -467,5 +469,143 @@ func TestStream_StoppingDuringADelegatedTask(t *testing.T) {
 				t.Fatalf("second turn answered by %q", a)
 			}
 		})
+	}
+}
+
+// faultySessions is a session service that fails on demand: Create fails with
+// createErr when it is set, and once failGet is set, Get returns getResp and
+// getErr instead of asking the wrapped service.
+type faultySessions struct {
+	session.Service
+	createErr error
+	failGet   atomic.Bool
+	getResp   *session.GetResponse
+	getErr    error
+}
+
+func (s *faultySessions) Create(ctx context.Context, req *session.CreateRequest) (*session.CreateResponse, error) {
+	if s.createErr != nil {
+		return nil, s.createErr
+	}
+	return s.Service.Create(ctx, req)
+}
+
+func (s *faultySessions) Get(ctx context.Context, req *session.GetRequest) (*session.GetResponse, error) {
+	if s.failGet.Load() {
+		return s.getResp, s.getErr
+	}
+	return s.Service.Get(ctx, req)
+}
+
+// Protects: a repair that cannot read the session back (the read fails, or the
+// service returns no session) is logged and changes nothing the consumer sees.
+func TestStream_RepairThatCannotReadTheSessionIsLogged(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		getResp *session.GetResponse
+		getErr  error
+		want    string
+	}{
+		{"read fails", nil, errors.New("database is down"), "database is down"},
+		{"no response", nil, nil, "the session service returned no session"},
+		{"no session", &session.GetResponse{}, nil, "the session service returned no session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			var calls int
+			svc := &faultySessions{Service: session.InMemoryService(), getResp: tc.getResp, getErr: tc.getErr}
+			a, err := New(Config{Name: "weather", Model: newFakeModel(say(call("get_weather", map[string]any{"city": "Jakarta"}))),
+				Tools: []Tool{ToolOf(weatherFunc(&calls))}, Sessions: svc})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var seen []EventKind
+			for e := range a.Stream(context.Background(), "u1", "", "weather?") {
+				seen = append(seen, e.Kind)
+				if e.Kind == KindToolCall {
+					svc.failGet.Store(true) // the session service fails from here on
+					break
+				}
+			}
+			if !slices.Equal(seen, []EventKind{KindSession, KindToolCall}) {
+				t.Fatalf("consumer saw %v", seen)
+			}
+			if got := logs.String(); !strings.Contains(got, "fluxoagent: could not answer the interrupted tool calls of session ") ||
+				!strings.Contains(got, tc.want) {
+				t.Fatalf("logged %q", got)
+			}
+		})
+	}
+}
+
+// ackLostAppends is a session service that stores an event holding a function
+// response but reports the append as failed, like a database whose commit
+// succeeded but whose acknowledgement was lost.
+type ackLostAppends struct{ session.Service }
+
+func (s ackLostAppends) AppendEvent(ctx context.Context, sess session.Session, ev *session.Event) error {
+	if err := s.Service.AppendEvent(ctx, sess, ev); err != nil {
+		return err
+	}
+	if ev.Content != nil && len(ev.Content.Parts) > 0 && ev.Content.Parts[0].FunctionResponse != nil {
+		return errors.New("connection reset after commit")
+	}
+	return nil
+}
+
+// Protects: a call whose response the session holds, although the run never
+// yielded it, is not answered a second time by the repair.
+func TestStream_StoredResponseTheRunDidNotSeeIsNotAnsweredAgain(t *testing.T) {
+	logs := captureLog(t)
+	var calls int
+	a, err := New(Config{Name: "weather", Model: newFakeModel(say(call("get_weather", map[string]any{"city": "Jakarta"}))),
+		Tools: []Tool{ToolOf(weatherFunc(&calls))}, Sessions: ackLostAppends{session.InMemoryService()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := collect(a.Stream(context.Background(), "u1", "", "weather?"))
+	if last := ev[len(ev)-1]; last.Kind != KindError || !strings.Contains(last.Err.Error(), "connection reset after commit") {
+		t.Fatalf("%v: %+v", kinds(ev), last)
+	}
+	for _, e := range ev {
+		if e.Kind == KindToolResult {
+			t.Fatalf("the run yielded the tool result: %v", kinds(ev))
+		}
+	}
+	stored := storedEvents(t, a, "u1", ev[0].SessionID)
+	assertStoredCallsAnsweredOnce(t, stored)
+	if last := stored[len(stored)-1].Content.Parts[0].FunctionResponse; calls != 1 || last == nil || fmt.Sprint(last.Response["temp_c"]) != "30" {
+		t.Fatalf("tool ran %d times, stored response %+v", calls, last)
+	}
+	if got := logs.String(); got != "" {
+		t.Fatalf("logged %q", got)
+	}
+}
+
+// Protects: the repair reads past stored events that have no content (here
+// the event of an earlier turn's failed response) and still answers the call.
+func TestStream_RepairSkipsStoredEventsWithoutContent(t *testing.T) {
+	var calls int
+	m := newFakeModel(say(&model.LLMResponse{ErrorCode: "SAFETY", ErrorMessage: "blocked by safety filters"}),
+		say(call("get_weather", map[string]any{"city": "Jakarta"})))
+	a := newAgent(t, m, ToolOf(weatherFunc(&calls)))
+	first := collect(a.Stream(context.Background(), "u1", "", "hi"))
+	if !slices.Equal(kinds(first), []EventKind{KindSession, KindError}) {
+		t.Fatalf("first turn: %v", kinds(first))
+	}
+	id := first[0].SessionID
+	if !slices.ContainsFunc(storedEvents(t, a, "u1", id), func(ev *session.Event) bool { return ev.Content == nil }) {
+		t.Fatal("precondition: the session holds no event without content")
+	}
+
+	for e := range a.Stream(context.Background(), "u1", id, "weather?") {
+		if e.Kind == KindToolCall {
+			break
+		}
+	}
+	stored := storedEvents(t, a, "u1", id)
+	assertStoredCallsAnsweredOnce(t, stored)
+	if got := stored[len(stored)-1].Content.Parts[0].FunctionResponse; got == nil || got.Response["error"] != interruptedText {
+		t.Fatalf("last stored event %+v", stored[len(stored)-1].Content)
 	}
 }

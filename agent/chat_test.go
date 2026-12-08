@@ -657,6 +657,17 @@ func TestForward_StopsAtAWriteErrorAndAfterTheLastEvent(t *testing.T) {
 	}
 }
 
+// Protects: events that end without a done or error event are all sent, and
+// Forward then returns nil.
+func TestForward_EventsWithoutALastEvent(t *testing.T) {
+	read := 0
+	w := httptest.NewRecorder()
+	err := Forward(newStream(t, w), events(&read, Event{Kind: KindSession, SessionID: "s"}, Event{Kind: KindDelta, Text: "x"}))
+	if got := names(w.Body.String()); err != nil || read != 2 || !slices.Equal(got, []string{"session", "delta"}) {
+		t.Fatalf("err %v, read %d, sent %v", err, read, got)
+	}
+}
+
 // names returns the event names of an event-stream body, in order.
 func names(body string) []string {
 	var out []string

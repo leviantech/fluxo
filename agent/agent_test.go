@@ -85,6 +85,98 @@ func TestNew_RejectsDuplicateToolNames(t *testing.T) {
 	}
 }
 
+// Protects: New reports an unusable entry of Tools, ADKTools or Toolsets by
+// its position, instead of handing it to ADK, which would only fail (or
+// dereference nil) on the first model call.
+func TestNew_RejectsUnusableToolEntries(t *testing.T) {
+	var n int
+	cases := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"nil Func", Config{Tools: []Tool{ToolOf[wIn, wOut](nil)}}, "Tools[0]: ToolOf was given a nil *fluxo.Func"},
+		{"zero Tool", Config{Tools: []Tool{ToolOf(weatherFunc(&n)), {}}}, "Tools[1] is the zero Tool; create it with ToolOf"},
+		{"nil ADK tool", Config{ADKTools: []tool.Tool{nil}}, "ADKTools[0] is nil"},
+		{"nil toolset", Config{Toolsets: []tool.Toolset{nil}}, "Toolsets[0] is nil"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Name, tc.cfg.Model = "a", newFakeModel()
+			a, err := New(tc.cfg)
+			if a != nil || err == nil || err.Error() != "fluxoagent: New: "+tc.want {
+				t.Fatalf("got %v, %v", a, err)
+			}
+		})
+	}
+}
+
+func TestWrap_RejectsANilAgent(t *testing.T) {
+	a, err := Wrap(nil)
+	if a != nil || err == nil || err.Error() != "fluxoagent: Wrap: agent is nil" {
+		t.Fatalf("got %v, %v", a, err)
+	}
+}
+
+// Protects: an agent tree that ADK's runner rejects (here two sub-agents with
+// the same name) is reported by Wrap, not left to fail at the first request.
+func TestWrap_ReportsAnAgentTreeTheRunnerRejects(t *testing.T) {
+	m := newFakeModel()
+	var subs []agent.Agent
+	for range 2 {
+		sub, err := llmagent.New(llmagent.Config{Name: "helper", Description: "Helps", Model: m})
+		if err != nil {
+			t.Fatal(err)
+		}
+		subs = append(subs, sub)
+	}
+	root, err := llmagent.New(llmagent.Config{Name: "root", Model: m, Mode: llmagent.ModeChat, SubAgents: subs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Wrap(root)
+	if a != nil || err == nil || !strings.HasPrefix(err.Error(), "fluxoagent: ") || !strings.Contains(err.Error(), `duplicate: "helper"`) {
+		t.Fatalf("got %v, %v", a, err)
+	}
+}
+
+// Protects: WithSessions makes Wrap keep the conversation in the given
+// service rather than in a private in-memory one.
+func TestWrap_WithSessionsStoresTheConversationInTheGivenService(t *testing.T) {
+	adk, err := llmagent.New(llmagent.Config{Name: "raw", Model: newFakeModel(say(text("hi there"))), Mode: llmagent.ModeChat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := session.InMemoryService()
+	a, err := Wrap(adk, WithSessions(svc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id, err := a.NewSession(ctx, "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply, err := a.Ask(ctx, "u1", id, "hello"); err != nil || reply != "hi there" {
+		t.Fatalf("%q %v", reply, err)
+	}
+	resp, err := svc.Get(ctx, &session.GetRequest{AppName: "raw", UserID: "u1", SessionID: id})
+	if err != nil {
+		t.Fatalf("the session is not in the given service: %v", err)
+	}
+	var texts []string
+	for ev := range resp.Session.Events().All() {
+		if ev.Content != nil {
+			for _, p := range ev.Content.Parts {
+				texts = append(texts, ev.Content.Role+":"+p.Text)
+			}
+		}
+	}
+	if strings.Join(texts, ",") != "user:hello,model:hi there" {
+		t.Fatalf("stored history %v", texts)
+	}
+}
+
 func TestWrap_AcceptsAnADKAgent(t *testing.T) {
 	adk, err := llmagent.New(llmagent.Config{Name: "raw", Model: newFakeModel()})
 	if err != nil {

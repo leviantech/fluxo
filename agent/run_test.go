@@ -14,9 +14,11 @@ import (
 	"testing"
 
 	"github.com/leviantech/fluxo"
+	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/agent/llmagent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/session"
+	"google.golang.org/adk/v2/tool"
 	"google.golang.org/genai"
 )
 
@@ -451,6 +453,13 @@ func TestEvent_Payload(t *testing.T) {
 		{Event{Kind: KindError, Err: errors.New("boom")}, `{"message":"the agent could not complete the request"}`},
 		{Event{Kind: KindError, Err: fluxo.NotFound("no such thing")}, `{"message":"no such thing"}`},
 		{Event{Kind: KindError, Err: fmt.Errorf("lookup: %w", fluxo.NotFound("no such thing"))}, `{"message":"no such thing"}`},
+		{Event{Kind: KindError, Err: &fluxo.HTTPError{Status: 404, Message: "no such thing"}}, `{"message":"no such thing"}`},
+		{Event{Kind: KindError, Err: fmt.Errorf("lookup: %w", &fluxo.HTTPError{Status: 404, Message: "no such thing"})}, `{"message":"no such thing"}`},
+		// An HTTPError without a message, or a typed-nil one, has nothing for clients.
+		{Event{Kind: KindError, Err: fluxo.HTTPError{Status: 500}}, `{"message":"the agent could not complete the request"}`},
+		{Event{Kind: KindError, Err: &fluxo.HTTPError{Status: 500}}, `{"message":"the agent could not complete the request"}`},
+		{Event{Kind: KindError, Err: (*fluxo.HTTPError)(nil)}, `{"message":"the agent could not complete the request"}`},
+		{Event{Kind: "unknown"}, `null`},
 	}
 	for _, tc := range cases {
 		got, _ := json.Marshal(tc.e.Payload())
@@ -584,5 +593,133 @@ func TestStream_SessionLookupOnACancelledContextIsAnError(t *testing.T) {
 	}
 	if n := sessionCount(t, a, "u1"); n != 0 || len(m.requests()) != 0 {
 		t.Fatalf("%d sessions created, model called %d times", n, len(m.requests()))
+	}
+}
+
+// Protects: a consumer that stops at the text of a failed response stops the
+// run there: no error event is yielded after the consumer has said stop.
+func TestStream_StoppingAtTheTextOfAFailedResponse(t *testing.T) {
+	truncated := text("Partial answer")
+	truncated.ErrorCode, truncated.ErrorMessage = "MAX_TOKENS", "answer truncated"
+	a := newAgent(t, newFakeModel(say(truncated)))
+	var seen []Event
+	for e := range a.Stream(context.Background(), "u1", "", "hi") {
+		seen = append(seen, e)
+		if e.Kind == KindDelta {
+			break
+		}
+	}
+	if !reflect.DeepEqual(kinds(seen), []EventKind{KindSession, KindDelta}) || seen[1].Text != "Partial answer" {
+		t.Fatalf("%+v", seen)
+	}
+}
+
+// Protects: a nil part in an event is skipped, not dereferenced; the parts
+// around it are still sent. ADK's LLM agent never yields one, but an agent
+// built with ADK directly and given to Wrap can.
+func TestStream_NilPartsAreSkipped(t *testing.T) {
+	custom, err := agent.New(agent.Config{Name: "custom", Description: "Replies with nil parts",
+		Run: func(ctx agent.InvocationContext) iter.Seq2[*session.Event, error] {
+			return func(yield func(*session.Event, error) bool) {
+				call := genai.NewPartFromFunctionCall("lookup", map[string]any{"q": "x"})
+				call.FunctionCall.ID = "call-1"
+				for _, parts := range [][]*genai.Part{
+					{nil, {Text: "Hel"}, nil, {Text: "lo"}},
+					{nil, call},
+				} {
+					ev := session.NewEvent(ctx, ctx.InvocationID())
+					ev.Author = "custom"
+					ev.LLMResponse = model.LLMResponse{Content: &genai.Content{Role: genai.RoleModel, Parts: parts}}
+					if !yield(ev, nil) {
+						return
+					}
+				}
+			}
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Wrap(custom)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := collect(a.Stream(context.Background(), "u1", "", "hi"))
+	if !reflect.DeepEqual(kinds(ev), []EventKind{KindSession, KindDelta, KindDelta, KindToolCall, KindDone}) ||
+		ev[1].Text != "Hel" || ev[2].Text != "lo" || ev[3].ToolName != "lookup" || ev[3].Args["q"] != "x" {
+		t.Fatalf("%+v", ev)
+	}
+}
+
+// Protects: a session service that cannot create a session fails NewSession
+// with an error wrapping the service's, and fails a run that needs a new
+// session with a single error event, before the model is called.
+func TestNewSession_CreateFailureIsReported(t *testing.T) {
+	boom := errors.New("database is down")
+	m := newFakeModel(say(text("unused")))
+	a, err := New(Config{Name: "weather", Model: m, Sessions: &faultySessions{Service: session.InMemoryService(), createErr: boom}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := a.NewSession(context.Background(), "u1")
+	if id != "" || !errors.Is(err, boom) || !strings.HasPrefix(err.Error(), "fluxoagent: create session: ") {
+		t.Fatalf("NewSession: %q %v", id, err)
+	}
+	ev := collect(a.Stream(context.Background(), "u1", "", "hi"))
+	if len(ev) != 1 || ev[0].Kind != KindError || !errors.Is(ev[0].Err, boom) {
+		t.Fatalf("Stream: %+v", ev)
+	}
+	if wire, _ := json.Marshal(ev[0].Payload()); strings.Contains(string(wire), "database is down") {
+		t.Fatalf("internal error text on the wire: %s", wire)
+	}
+	if _, err := a.Ask(context.Background(), "u1", "", "hi"); !errors.Is(err, boom) {
+		t.Fatalf("Ask: %v", err)
+	}
+	if n := len(m.requests()); n != 0 {
+		t.Fatalf("model called %d times", n)
+	}
+}
+
+// quotaError is a typed error a tool may return wrapped.
+type quotaError struct{ tenant string }
+
+func (e *quotaError) Error() string { return "quota exceeded for " + e.tenant }
+
+// Protects: the error ADK receives from a ToolOf tool keeps the function's
+// error reachable with errors.Is and errors.As (here from an ADK
+// OnToolErrorCallback), while the model sees the error's own text.
+func TestToolOf_ToolErrorKeepsTheFunctionErrorReachable(t *testing.T) {
+	cause := &quotaError{tenant: "acme"}
+	f := fluxo.Define("get_weather", "Current weather in a city",
+		func(context.Context, wIn) (wOut, error) { return wOut{}, fmt.Errorf("lookup: %w", cause) })
+	seen := make(chan error, 1)
+	adk, err := llmagent.New(llmagent.Config{Name: "raw", Mode: llmagent.ModeChat,
+		Model: newFakeModel(say(call("get_weather", map[string]any{"city": "Oslo"})), say(text("sorry"))),
+		Tools: []tool.Tool{ToolOf(f).tool},
+		OnToolErrorCallbacks: []llmagent.OnToolErrorCallback{
+			func(_ agent.Context, _ tool.Tool, _ map[string]any, err error) (map[string]any, error) {
+				seen <- err
+				return nil, nil // keep ADK's own handling of the error
+			},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := Wrap(adk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := collect(a.Stream(context.Background(), "u1", "", "weather?"))
+	var got error
+	select {
+	case got = <-seen:
+	default:
+		t.Fatalf("the tool error callback was not called: %v", kinds(ev))
+	}
+	var qe *quotaError
+	if !errors.Is(got, cause) || !errors.As(got, &qe) || qe != cause || got.Error() != "lookup: quota exceeded for acme" {
+		t.Fatalf("callback saw %#v", got)
+	}
+	if len(ev) < 3 || ev[2].Kind != KindToolResult || ev[2].Result["error"] != "lookup: quota exceeded for acme" {
+		t.Fatalf("%+v", ev)
 	}
 }
