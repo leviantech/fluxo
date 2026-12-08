@@ -217,6 +217,12 @@ On success the output is sent both as structured content and as its JSON text.
 
 These are programming errors, caught when the server is built at startup.
 
+A search function built with `fluxorag.Define` (package `rag` of the core
+module) is such a function too: `fluxomcp.Add(srv, search)` makes the
+application's own search an MCP tool that takes `query` and an optional
+`limit` and returns the matching documents. See the
+[`fluxorag` guide](../rag/README.md).
+
 ## Errors
 Every failure of a call is reported to the client as a **tool error result**,
 never as a protocol error, whatever the error's type: invalid arguments, a

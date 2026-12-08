@@ -25,6 +25,7 @@
 - [Defined Functions](#defined-functions)
 - [Agents (`fluxoagent`)](#agents-fluxoagent)
 - [MCP Server (`fluxomcp`)](#mcp-server-fluxomcp)
+- [Retrieval (`fluxorag`)](#retrieval-fluxorag)
 - [Server-Sent Events (SSE)](#server-sent-events-sse)
 - [Gin Integration & Middleware](#gin-integration--middleware)
 - [Context Values](#context-values)
@@ -41,6 +42,7 @@ Fluxo focuses on developer productivity: type‑safe generic handlers, automatic
 - **Automatic binding** from multiple sources: `json`, `query`, `path`, `form`, `multipart`, `header`
 - **Built‑in validation** via `go-playground/validator`
 - **Define once, serve three ways**: a function defined once with `Define` is a REST endpoint, an agent tool and an MCP tool
+- **Retrieval as a tool**: plug your own search into an agent with `fluxorag`
 - **Server‑Sent Events (SSE)** streaming with automatic client‑disconnect detection
 - **Automatic Swagger/OpenAPI** generation with `WithSwagger(title, version)`
 - **Full gin integration** - native gin.Context and middleware support
@@ -523,6 +525,39 @@ Nothing else in the process may write to standard output while `RunStdio` runs.
 - **Scope**: tools only, server side only. `srv.SDK()` returns the underlying SDK server for anything not wrapped (resources, prompts, other transports); to call MCP servers from an agent, see `Config.Toolsets` above.
 
 See [`mcp/examples/server`](mcp/examples/server/main.go) for a runnable version.
+
+## Retrieval (`fluxorag`)
+The retrieval pipeline of an application (ingestion, chunking, embeddings, the
+vector store) stays the application's own. Package `fluxorag`, part of the core
+module (`import fluxorag "github.com/leviantech/fluxo/rag"`; not yet in a
+tagged release, the latest being v0.3.0), only connects that existing search to
+an agent: implement `Retrieve` over your store, and `Define` makes it an agent
+tool, an MCP tool and a REST endpoint. Retrieval is a tool the model decides to
+call, not a search run on every message.
+
+```go
+search := fluxorag.Define("search_docs", "Search the product documentation",
+    fluxorag.RetrieverFunc(func(ctx context.Context, q fluxorag.Query) ([]fluxorag.Document, error) {
+        user, ok := fluxo.AuthenticatedUser[*User](ctx)
+        if !ok {
+            return nil, fluxo.Unauthorized("sign in to search")
+        }
+        return store.Search(ctx, user.TenantID, q.Text, q.Limit) // your own search
+    }))
+
+tools := []fluxoagent.Tool{fluxoagent.ToolOf(search)} // agent: pass in fluxoagent.Config.Tools
+fluxomcp.Add(srv, search)                              // MCP
+app.GET("/search", fluxo.Serve(search))                // REST
+```
+
+The function trims the query (a blank one is a 400), sets the limit (5 by
+default, at most 20) and passes the request's context to `Retrieve`.
+
+- **Identity**: the model writes the `Query`, so it carries only what to search for and how many results. Who is asking, and every access filter, comes from the `context.Context`, as with `fluxo.AuthenticatedUser` above.
+- **Errors**: a `fluxo.HTTPError` from `Retrieve`, by value or by pointer, wrapped or not, reaches the caller as it is, so it can answer 403 on purpose. Any other error is logged (`fluxorag: <name>: <err>` by default, or passed to `WithErrorHandler`) and the caller gets 503 `search is temporarily unavailable`, so no backend detail reaches a response or the model. A panic in `Retrieve` is handled the same way: recovered, given to the error handler with its stack, and answered with the same 503.
+
+The full guide is the package's [README](rag/README.md); see
+[`examples/rag`](examples/rag/main.go) for a runnable version.
 
 ## Server-Sent Events (SSE)
 Push real-time updates over a persistent HTTP connection with `HandleSSE`. It
