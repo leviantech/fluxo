@@ -93,7 +93,7 @@ func TestServe_Routes(t *testing.T) {
 		{"POST", "/weather", `{"city":"ctx"}`, 200, `"temp_c":9`},
 		{"POST", "/weather", `{"city":"J"}`, 400, `Validation failed`},
 		{"POST", "/weather", `{"city":"nope"}`, 404, `no such city`},
-		{"POST", "/weather", `{"city":"boom"}`, 500, `Internal server error: upstream down`},
+		{"POST", "/weather", `{"city":"boom"}`, 500, `{"error":"Internal server error"}`},
 	}
 	for _, tc := range cases {
 		req := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))

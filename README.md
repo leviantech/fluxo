@@ -22,6 +22,7 @@
 - [Binding Sources](#binding-sources)
 - [Content-Type Automatic Detection](#contenttype-automatic-detection)
 - [Validation](#validation)
+- [Errors and Status Codes](#errors-and-status-codes)
 - [Defined Functions](#defined-functions)
 - [Agents (`fluxoagent`)](#agents-fluxoagent)
 - [MCP Server (`fluxomcp`)](#mcp-server-fluxomcp)
@@ -31,6 +32,7 @@
 - [Context Values](#context-values)
 - [Mounting an http.Handler](#mounting-an-httphandler)
 - [Automatic Swagger/OpenAPI](#automatic-swaggeropenapi)
+- [Upgrading to v0.5.0](#upgrading-to-v050)
 - [Performance & Ecosystem](#performance--ecosystem)
 - [Why Fluxo?](#why-fluxo)
 - [License](#license)
@@ -94,6 +96,9 @@ func main() {
 - Form & Multipart: `form:"..."`
 - Headers: `header:"..."`
 
+Only a field with the matching tag is filled from the query string, the path,
+a form or a header. A field without a binding tag is filled from a JSON body only.
+
 Example with query + path:
 ```go
 type SearchRequest struct {
@@ -133,10 +138,55 @@ app.POST("/upload", fluxo.Handle(func(ctx *fluxo.Context, req UploadReq) (Upload
 }))
 ```
 
+JSON body rules:
+- Anything after the JSON value is answered with 400.
+- A request type with nothing to read from the body (`struct{}`, or only `uri` and `header` fields) leaves the body unread.
+- A form sent to a type without `form` tags is answered with 415.
+- An empty body is accepted. `fluxo.New().WithStrictJSON()` answers 400 to an empty body when the type has JSON fields, and to keys the type does not have. `Middleware` is not strict, since it may read only part of the body.
+- `fluxo.New().WithMaxBodyBytes(64 << 10)` limits bodies on every route; a larger one is answered with 413. There is no limit by default.
+
 ## Validation
 - Use `validate:"..."` tags (e.g. `required`, `email`, `min`, `max`, `len`).
 - Validation errors return HTTP 400 with formatted messages.
 - A request type that is a pointer to a struct is validated as well; an empty request or a JSON `null` body is validated as an empty struct.
+
+## Errors and Status Codes
+A success is sent with 200, or with the status the handler set:
+
+```go
+func CreateUser(ctx *fluxo.Context, req CreateUserReq) (User, error) {
+    user, err := store.Create(ctx.Request.Context(), req.Name)
+    if err != nil {
+        return User{}, err
+    }
+    ctx.Status(http.StatusCreated)
+    return user, nil
+}
+```
+
+If the handler writes a response itself, Fluxo adds nothing to it.
+
+| Error | Response |
+|---|---|
+| Request that cannot be read or is invalid (`*fluxo.BindError`) | 400, 413 or 415 `{"error": "<message>"}` |
+| `fluxo.HTTPError`, also when wrapped with `%w` | its status, `{"status": ..., "message": "..."}` |
+| Any other error | 500 `{"error": "Internal server error"}`; the text goes to `slog` only |
+
+`WithErrorHandler` replaces all of this, including the logging, with one function:
+
+```go
+app := fluxo.New().WithErrorHandler(func(ctx *fluxo.Context, err error) (int, any) {
+    var bindErr *fluxo.BindError
+    switch {
+    case errors.As(err, &bindErr):
+        return bindErr.Status, gin.H{"code": "bad_request"}
+    case errors.Is(err, ErrNoPlayer):
+        return http.StatusUnauthorized, gin.H{"code": "login_required"}
+    }
+    slog.Error("request failed", "path", ctx.Request.URL.Path, "err", err)
+    return http.StatusInternalServerError, gin.H{"code": "server_error"}
+})
+```
 
 ## Defined Functions
 A function written once with `Define` is free of any transport: it takes a
@@ -185,7 +235,7 @@ says, and an argument the struct has no field for is rejected.
 
 Rules:
 - The name must match `^[A-Za-z_][A-Za-z0-9_-]{0,63}$` and the description must not be empty; `Define` panics otherwise (or if the function is nil). `Name()` and `Description()` return them.
-- `Serve` behaves like `Handle`: binding or validation failures return 400, an `HTTPError` is sent with its status, any other error returns 500, and the types appear in OpenAPI. The function receives the request's `context.Context` (see [Context Values](#context-values)). An input that is not a struct or a pointer to one, such as `map[string]any`, is bound from the body only.
+- `Serve` behaves like `Handle`: errors, status codes and `WithErrorHandler` work as described in [Errors and Status Codes](#errors-and-status-codes), and the types appear in OpenAPI. The function receives the request's `context.Context` (see [Context Values](#context-values)). An input that is not a struct or a pointer to one, such as `map[string]any`, is bound from the body only.
 - `Call` validates the input (messages in English) and, if it is invalid, returns an `HTTPError` with status 400 without running the function. Errors from the function are returned unchanged. A pointer-to-struct input is validated too, and a nil pointer is rejected.
 
 Use `Handle` instead when the handler needs `*fluxo.Context`, for example to read
@@ -371,7 +421,7 @@ for e := range a.Stream(ctx, userID, id, "Which one is warmer?") {
 pass the events to `Forward`, which writes them as `Chat` does. `Forward` sends
 only the client-safe form of an error, so read `Event.Err` on the way through,
 and handle `Forward`'s own error instead of returning it: `HandleSSE` would send
-it to the client as `{"message":"Stream error: ..."}`. `Chat` does both for you.
+it to the client as an error event of its own. `Chat` does both for you.
 
 ```go
 app.POST("/support", fluxo.HandleSSE(func(c *fluxo.Context, req fluxoagent.ChatRequest, s *fluxo.SSEStream) error {
@@ -590,7 +640,7 @@ app.GET("/events", fluxo.HandleSSE(StreamHandler))
 - `stream.SendRaw(event, raw)` – pushes a raw string; multi-line data is split into multiple `data:` fields.
 - `stream.Comment(text)` / `stream.Ping()` – keep-alive comments that clients ignore.
 - `stream.Done()` – closed when the client disconnects or the stream closes; `select` on it to stop long-running loops.
-- Errors returned after the stream is established are pushed as an `error` event instead of a JSON status response.
+- Errors returned after the stream is established are pushed as an `error` event instead of a JSON status response. An `HTTPError` is sent as it is; any other error is logged and sent as `{"message":"Internal server error"}`. With `WithErrorHandler`, the body it returns is sent.
 
 ```bash
 curl -N "http://localhost:8080/events?topic=news"
@@ -678,6 +728,7 @@ app.Mount("/legacy", legacy)
 - **Proper Parameter Documentation**: GET requests show query/path parameters, POST requests show request bodies
 - **Full Validation Rules**: All `validate:"..."` tags are documented in the schema
 - **SSE Routes**: `HandleSSE` routes are listed with their parameters and a `text/event-stream` 200 response; the shape of the events is not described
+- **Shared Schemas**: Named structs are listed under `components.schemas` and referenced with `$ref`
 - **Complete OpenAPI 3.0 Specification**: Generated automatically from your Go structs
 
 ### Swagger Parameter Examples
@@ -705,6 +756,16 @@ type LoginRequest struct {
     Password string `form:"password" validate:"required"` // Documented in requestBody
 }
 ```
+
+## Upgrading to v0.5.0
+These defaults changed; check them before upgrading:
+- **500 responses** no longer contain the error text: `{"error":"Internal server error"}`. Find the text in the `slog` output. The `error` event of `HandleSSE` changed the same way.
+- **A wrapped `HTTPError`** is answered with its own status instead of 500.
+- **Fields without a tag** are no longer filled from the query string, path, headers or a form by their Go name. Add `form:"Name"`, `uri:"Name"` or `header:"Name"` where you relied on it, also for file fields.
+- **Data after the JSON value** is answered with 400, and a form sent to a type without `form` tags with 415.
+- **`ctx.Status(...)`** in a handler now sets the status of the success response; it used to be overwritten with 200. The same goes for `ctx.Redirect(...)` on a non-GET route. A handler that writes its own response no longer gets JSON appended to it.
+- **A body the request type does not use** is not read, so invalid JSON in it no longer causes a 400.
+- **`/openapi.json`** refers to named structs with `$ref` instead of repeating them.
 
 ## Performance & Ecosystem
 Built on **gin** - one of the fastest Go web frameworks:

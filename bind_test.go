@@ -67,7 +67,7 @@ func TestBindRequest_ErrorTextIsTheResponseMessage(t *testing.T) {
 		if tc.setup != nil {
 			tc.setup(c)
 		}
-		_, err := bindRequest[in](c)
+		_, err := bindRequest[in](c, false)
 		if err == nil || !strings.HasPrefix(err.Error(), tc.prefix) {
 			t.Fatalf("%s %s: got %v, want prefix %q", tc.method, tc.target, err, tc.prefix)
 		}
@@ -81,7 +81,7 @@ func TestBindRequest_Success(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"a"}`))
 	c.Request.Header.Set("Content-Type", "application/json")
-	got, err := bindRequest[in](c)
+	got, err := bindRequest[in](c, false)
 	if err != nil || got.Name != "a" {
 		t.Fatalf("got %+v, %v", got, err)
 	}
@@ -95,7 +95,7 @@ func TestBindRequest_PointerRequest(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = httptest.NewRequest("POST", "/", strings.NewReader(body))
 		c.Request.Header.Set("Content-Type", "application/json")
-		return bindRequest[*in](c)
+		return bindRequest[*in](c, false)
 	}
 
 	got, err := bind(`{"name":"a"}`)

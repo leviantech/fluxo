@@ -368,7 +368,7 @@ func TestHandleSSE_GenericErrorPushesEvent(t *testing.T) {
 		t.Fatalf("status=%d, want 200", w.Code)
 	}
 	body := w.Body.String()
-	if !strings.Contains(body, "event: error\n") || !strings.Contains(body, "Stream error: kaboom") {
+	if !strings.Contains(body, "event: error\n") || !strings.Contains(body, `data: {"message":"Internal server error"}`) || strings.Contains(body, "kaboom") {
 		t.Errorf("expected generic error event in body:\n%s", body)
 	}
 }
@@ -389,8 +389,8 @@ func TestSSEStream_SendJSONEncodeError(t *testing.T) {
 		t.Fatalf("status=%d, want 200", w.Code)
 	}
 	body := w.Body.String()
-	if !strings.Contains(body, "SSE encode failed") {
-		t.Errorf("expected encode error event in body:\n%s", body)
+	if !strings.Contains(body, `data: {"message":"Internal server error"}`) {
+		t.Errorf("expected error event in body:\n%s", body)
 	}
 }
 

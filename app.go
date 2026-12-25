@@ -16,6 +16,7 @@ type App struct {
 	swagger       *SwaggerGenerator
 	enableSwagger bool
 	handlers      map[string]handlerInfo // Store handler type information
+	settings      *settings
 }
 
 type handlerInfo struct {
@@ -28,11 +29,14 @@ type handlerInfo struct {
 
 func New() *App {
 	gin.SetMode(gin.ReleaseMode)
-	return &App{
+	a := &App{
 		router:        gin.New(),
 		enableSwagger: false,
 		handlers:      make(map[string]handlerInfo),
+		settings:      &settings{},
 	}
+	a.router.Use(a.settings.prepare)
+	return a
 }
 
 func (a *App) GET(path string, handlers ...gin.HandlerFunc) {

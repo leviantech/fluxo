@@ -3,8 +3,6 @@
 package fluxo
 
 import (
-	"fmt"
-	"net/http"
 	"reflect"
 	"sync"
 
@@ -43,25 +41,21 @@ func Handle[Req any, Res any](fn HandlerFunc[Req, Res]) gin.HandlerFunc {
 	resType := reflect.TypeOf(resZero)
 
 	handler := func(ctx *gin.Context) {
-		req, err := bindRequest[Req](ctx)
+		req, err := bindRequest[Req](ctx, settingsOf(ctx).strictJSON)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			respondError(ctx, err)
 			return
 		}
 
 		// Call the handler function
 		res, err := fn(&Context{Context: ctx}, req)
 		if err != nil {
-			if httpErr, ok := err.(HTTPError); ok {
-				ctx.JSON(httpErr.Status, httpErr)
-			} else {
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Internal server error: %v", err)})
-			}
+			respondError(ctx, err)
 			return
 		}
 
-		// Return success response
-		ctx.JSON(http.StatusOK, res)
+		// Return success response, with the status the handler set
+		respond(ctx, res)
 	}
 
 	// Determine content types based on struct tags
@@ -80,9 +74,9 @@ func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 	reqType := reflect.TypeOf(reqZero)
 
 	handler := func(ctx *gin.Context) {
-		req, err := bindRequest[Req](ctx)
+		req, err := bindRequest[Req](ctx, false)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			respondError(ctx, err)
 			ctx.Abort()
 			return
 		}
@@ -90,11 +84,7 @@ func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 		// Call the middleware function
 		err = fn(&Context{Context: ctx}, req)
 		if err != nil {
-			if httpErr, ok := err.(HTTPError); ok {
-				ctx.JSON(httpErr.Status, httpErr)
-			} else {
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Internal server error: %v", err)})
-			}
+			respondError(ctx, err)
 			ctx.Abort()
 			return
 		}
@@ -112,54 +102,17 @@ func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 	return handler
 }
 
-// detectContentTypes analyzes struct tags to determine appropriate content types
+// detectContentTypes returns the content types to document for a request body
+// of type reqType, from the fields that bindBody would fill.
 func detectContentTypes(reqType reflect.Type) []string {
-	if reqType == nil || reqType.Kind() != reflect.Struct {
-		return []string{"application/json"}
+	use := bodyUseOf(reqType)
+	switch {
+	case use.file:
+		return []string{"multipart/form-data"}
+	case use.form && use.json:
+		return []string{"application/x-www-form-urlencoded", "application/json"}
+	case use.form:
+		return []string{"application/x-www-form-urlencoded"}
 	}
-
-	var hasJSON, hasForm, hasFile bool
-
-	// Analyze struct fields
-	for i := 0; i < reqType.NumField(); i++ {
-		field := reqType.Field(i)
-
-		// Check for json tags
-		if jsonTag := field.Tag.Get("json"); jsonTag != "" && jsonTag != "-" {
-			hasJSON = true
-		}
-
-		// Check for form tags
-		if formTag := field.Tag.Get("form"); formTag != "" && formTag != "-" {
-			hasForm = true
-		}
-
-		// Check for file upload fields
-		if field.Type.String() == "*multipart.FileHeader" ||
-			field.Type.String() == "[]*multipart.FileHeader" {
-			hasFile = true
-		}
-	}
-
-	// Determine content types based on analysis
-	var contentTypes []string
-
-	if hasFile {
-		// If there are file fields, must use multipart
-		contentTypes = append(contentTypes, "multipart/form-data")
-	} else if hasForm {
-		// If there are form tags, support both form and JSON
-		contentTypes = append(contentTypes, "application/x-www-form-urlencoded")
-		if hasJSON {
-			contentTypes = append(contentTypes, "application/json")
-		}
-	} else if hasJSON {
-		// If only JSON tags, use JSON
-		contentTypes = append(contentTypes, "application/json")
-	} else {
-		// Default to JSON
-		contentTypes = append(contentTypes, "application/json")
-	}
-
-	return contentTypes
+	return []string{"application/json"}
 }

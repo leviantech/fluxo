@@ -5,8 +5,12 @@ package fluxo
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/http"
+	"path"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -57,6 +61,8 @@ type MediaType struct {
 }
 
 type Schema struct {
+	Ref         string            `json:"$ref,omitempty"`
+	AllOf       []Schema          `json:"allOf,omitempty"`
 	Type        string            `json:"type,omitempty"`
 	Properties  map[string]Schema `json:"properties,omitempty"`
 	Required    []string          `json:"required,omitempty"`
@@ -79,8 +85,10 @@ type Parameter struct {
 }
 
 type SwaggerGenerator struct {
-	spec      OpenAPISpec
-	pageTitle string
+	spec        OpenAPISpec
+	pageTitle   string
+	schemaNames map[reflect.Type]string // component name of each named struct
+	openSlices  []reflect.Type          // slice types being described
 }
 
 type SwaggerOption func(*SwaggerGenerator)
@@ -111,7 +119,8 @@ func NewSwaggerGenerator(title, version string, opts ...SwaggerOption) *SwaggerG
 				Schemas: make(map[string]Schema),
 			},
 		},
-		pageTitle: title,
+		pageTitle:   title,
+		schemaNames: make(map[reflect.Type]string),
 	}
 
 	for _, opt := range opts {
@@ -122,74 +131,33 @@ func NewSwaggerGenerator(title, version string, opts ...SwaggerOption) *SwaggerG
 	return sg
 }
 
-// Generate returns the OpenAPI spec as a map (for JSON serialization)
+// Generate returns the OpenAPI spec as a map (for JSON serialization). It
+// works on a copy of sg, so it is safe for concurrent use and always returns
+// the same document for the same handlers.
 func (sg *SwaggerGenerator) Generate(handlers map[string]handlerInfo) map[string]interface{} {
-	// Process all handlers to build the spec
-	for _, info := range handlers {
-		sg.AddEndpoint(info.method, info.path, info.reqTypes, info.resType, info.contentType)
+	doc := &SwaggerGenerator{spec: sg.spec, schemaNames: maps.Clone(sg.schemaNames)}
+	doc.spec.Paths = maps.Clone(sg.spec.Paths)
+	doc.spec.Components.Schemas = maps.Clone(sg.spec.Components.Schemas)
+
+	// Sorted, because the order decides which of two same-named types keeps
+	// the short component name.
+	for _, key := range slices.Sorted(maps.Keys(handlers)) {
+		info := handlers[key]
+		doc.AddEndpoint(info.method, info.path, info.reqTypes, info.resType, info.contentType)
 	}
 
 	// Convert to map for JSON serialization
 	result := make(map[string]interface{})
-	data, _ := json.Marshal(sg.spec)
+	data, _ := json.Marshal(doc.spec)
 	json.Unmarshal(data, &result)
 	return result
 }
 
-// detectSwaggerContentTypes analyzes struct tags to determine appropriate content types for swagger
-func (sg *SwaggerGenerator) detectSwaggerContentTypes(requestType reflect.Type) []string {
-	if requestType == nil || requestType.Kind() != reflect.Struct {
-		return []string{"application/json"}
-	}
-
-	var hasJSON, hasForm, hasFile bool
-
-	// Analyze struct fields
-	for i := 0; i < requestType.NumField(); i++ {
-		field := requestType.Field(i)
-
-		// Check for json tags
-		if jsonTag := field.Tag.Get("json"); jsonTag != "" && jsonTag != "-" {
-			hasJSON = true
-		}
-
-		// Check for form tags
-		if formTag := field.Tag.Get("form"); formTag != "" && formTag != "-" {
-			hasForm = true
-		}
-
-		// Check for file upload fields
-		if field.Type.String() == "*multipart.FileHeader" ||
-			field.Type.String() == "[]*multipart.FileHeader" {
-			hasFile = true
-		}
-	}
-
-	// Determine content types based on analysis
-	var contentTypes []string
-
-	if hasFile {
-		// If there are file fields, must use multipart
-		contentTypes = append(contentTypes, "multipart/form-data")
-	} else if hasForm {
-		// If there are form tags, support both form and JSON
-		contentTypes = append(contentTypes, "application/x-www-form-urlencoded")
-		if hasJSON {
-			contentTypes = append(contentTypes, "application/json")
-		}
-	} else if hasJSON {
-		// If only JSON tags, use JSON
-		contentTypes = append(contentTypes, "application/json")
-	} else {
-		// Default to JSON
-		contentTypes = append(contentTypes, "application/json")
-	}
-
-	return contentTypes
-}
-
 // generateParameters creates OpenAPI parameters for both query and path parameters
 func (sg *SwaggerGenerator) generateParameters(requestType reflect.Type, path string) []Parameter {
+	if requestType != nil && requestType.Kind() == reflect.Pointer {
+		requestType = requestType.Elem()
+	}
 	if requestType == nil || requestType.Kind() != reflect.Struct {
 		return nil
 	}
@@ -352,36 +320,7 @@ func (sg *SwaggerGenerator) AddEndpoint(method, path string, requestTypes []refl
 
 		// Non-GET/HEAD methods can have a request body
 		if method != "GET" && method != "HEAD" {
-			operation.RequestBody = &RequestBody{
-				Description: "Request body",
-				Content:     make(map[string]MediaType),
-				Required:    true,
-			}
-
-			// Merge content types and schemas from all request types
-			for _, rt := range requestTypes {
-				cts := sg.detectSwaggerContentTypes(rt)
-				schema := sg.generateSchema(rt)
-
-				for _, ct := range cts {
-					existing, exists := operation.RequestBody.Content[ct]
-					if !exists {
-						operation.RequestBody.Content[ct] = MediaType{Schema: schema}
-					} else {
-						// Merge schemas if they are objects
-						if existing.Schema.Type == "object" && schema.Type == "object" {
-							if existing.Schema.Properties == nil {
-								existing.Schema.Properties = make(map[string]Schema)
-							}
-							for k, v := range schema.Properties {
-								existing.Schema.Properties[k] = v
-							}
-							existing.Schema.Required = append(existing.Schema.Required, schema.Required...)
-							operation.RequestBody.Content[ct] = existing
-						}
-					}
-				}
-			}
+			operation.RequestBody = sg.generateRequestBody(requestTypes)
 		}
 	}
 
@@ -404,6 +343,35 @@ func (sg *SwaggerGenerator) AddEndpoint(method, path string, requestTypes []refl
 	}
 
 	sg.spec.Paths[path] = pathItem
+}
+
+// generateRequestBody describes the body read by requestTypes, or returns nil
+// when none of them reads it. Types reading the same content type are combined
+// with allOf.
+func (sg *SwaggerGenerator) generateRequestBody(requestTypes []reflect.Type) *RequestBody {
+	content := make(map[string]MediaType)
+	for _, rt := range requestTypes {
+		if bodyUseOf(rt).none() {
+			continue
+		}
+		schema := sg.generateSchema(rt)
+		for _, ct := range detectContentTypes(rt) {
+			existing, exists := content[ct]
+			switch {
+			case !exists:
+				content[ct] = MediaType{Schema: schema}
+			case len(existing.Schema.AllOf) > 0:
+				existing.Schema.AllOf = append(existing.Schema.AllOf, schema)
+				content[ct] = existing
+			default:
+				content[ct] = MediaType{Schema: Schema{AllOf: []Schema{existing.Schema, schema}}}
+			}
+		}
+	}
+	if len(content) == 0 {
+		return nil
+	}
+	return &RequestBody{Description: "Request body", Content: content, Required: true}
 }
 
 func (sg *SwaggerGenerator) generateSchema(t reflect.Type) Schema {
@@ -430,6 +398,11 @@ func (sg *SwaggerGenerator) generateSchema(t reflect.Type) Schema {
 	case reflect.Struct:
 		return sg.generateStructSchema(t)
 	case reflect.Slice:
+		if slices.Contains(sg.openSlices, t) { // a slice of itself
+			return Schema{Type: "array", Items: &Schema{}}
+		}
+		sg.openSlices = append(sg.openSlices, t)
+		defer func() { sg.openSlices = sg.openSlices[:len(sg.openSlices)-1] }()
 		it := t.Elem()
 		if it.Kind() == reflect.Ptr {
 			it = it.Elem()
@@ -448,20 +421,51 @@ func isFileHeader(t reflect.Type) bool {
 	return t.PkgPath() == "mime/multipart" && t.Name() == "FileHeader"
 }
 
+// schemaNameDisallowed matches what a component name may not contain, such as
+// the brackets in the name of a generic type.
+var schemaNameDisallowed = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+// newSchemaName returns an unused component name for t: its own name, then
+// with its package, then with a number.
+func (sg *SwaggerGenerator) newSchemaName(t reflect.Type) string {
+	clean := func(s string) string {
+		return strings.Trim(schemaNameDisallowed.ReplaceAllString(s, "_"), "_")
+	}
+	name := clean(t.Name())
+	if name == "" { // no character allowed in a component name
+		name = "Schema"
+	}
+	if _, taken := sg.spec.Components.Schemas[name]; !taken {
+		return name
+	}
+	qualified := clean(path.Base(t.PkgPath()) + "." + t.Name())
+	name = qualified
+	for i := 2; ; i++ {
+		if _, taken := sg.spec.Components.Schemas[name]; !taken {
+			return name
+		}
+		name = fmt.Sprintf("%s_%d", qualified, i)
+	}
+}
+
+// generateStructSchema adds the named struct t to the components, once, and
+// returns a reference to it. An anonymous struct is described in place.
 func (sg *SwaggerGenerator) generateStructSchema(t reflect.Type) Schema {
-	schemaName := t.Name()
-	if schemaName == "" {
-		schemaName = "Anonymous"
+	if t.Name() == "" {
+		return sg.describeStruct(t)
 	}
-
-	// Check if we already have this schema
-	if _, ok := sg.spec.Components.Schemas[schemaName]; ok {
-		return Schema{Description: "Reference to " + schemaName} // Should ideally use $ref
+	name, ok := sg.schemaNames[t]
+	if !ok {
+		name = sg.newSchemaName(t)
+		// Registered before its fields are described: they may refer to t.
+		sg.schemaNames[t] = name
+		sg.spec.Components.Schemas[name] = Schema{}
+		sg.spec.Components.Schemas[name] = sg.describeStruct(t)
 	}
+	return Schema{Ref: "#/components/schemas/" + name}
+}
 
-	// Set a placeholder to prevent infinite recursion
-	sg.spec.Components.Schemas[schemaName] = Schema{Type: "object", Description: "Circular reference"}
-
+func (sg *SwaggerGenerator) describeStruct(t reflect.Type) Schema {
 	schema := Schema{
 		Type:       "object",
 		Properties: make(map[string]Schema),
@@ -490,6 +494,10 @@ func (sg *SwaggerGenerator) generateStructSchema(t reflect.Type) Schema {
 
 		// Add validation info
 		if validateTag := field.Tag.Get("validate"); validateTag != "" {
+			if fieldSchema.Ref != "" {
+				// OpenAPI 3.0 ignores anything next to a $ref.
+				fieldSchema = Schema{AllOf: []Schema{fieldSchema}}
+			}
 			fieldSchema.Description = "Validation: " + validateTag
 
 			// Parse basic validation rules
@@ -503,9 +511,6 @@ func (sg *SwaggerGenerator) generateStructSchema(t reflect.Type) Schema {
 
 		schema.Properties[fieldName] = fieldSchema
 	}
-
-	// Store the schema for reuse
-	sg.spec.Components.Schemas[schemaName] = schema
 
 	return schema
 }
