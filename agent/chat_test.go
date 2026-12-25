@@ -558,8 +558,7 @@ func TestChat_AppearsInOpenAPI(t *testing.T) {
 			RequestBody struct {
 				Content map[string]struct {
 					Schema struct {
-						Properties map[string]any `json:"properties"`
-						Required   []string       `json:"required"`
+						Ref string `json:"$ref"`
 					} `json:"schema"`
 				} `json:"content"`
 			} `json:"requestBody"`
@@ -567,6 +566,12 @@ func TestChat_AppearsInOpenAPI(t *testing.T) {
 				Content map[string]any `json:"content"`
 			} `json:"responses"`
 		} `json:"paths"`
+		Components struct {
+			Schemas map[string]struct {
+				Properties map[string]any `json:"properties"`
+				Required   []string       `json:"required"`
+			} `json:"schemas"`
+		} `json:"components"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &spec); err != nil {
 		t.Fatalf("spec is not JSON: %v", err)
@@ -576,8 +581,9 @@ func TestChat_AppearsInOpenAPI(t *testing.T) {
 		t.Fatalf("no POST /chat in %s", w.Body.String())
 	}
 	body, ok := op.RequestBody.Content["application/json"]
-	if !ok || body.Schema.Properties["message"] == nil || body.Schema.Properties["session_id"] == nil ||
-		!slices.Contains(body.Schema.Required, "message") {
+	schema := spec.Components.Schemas[strings.TrimPrefix(body.Schema.Ref, "#/components/schemas/")]
+	if !ok || schema.Properties["message"] == nil || schema.Properties["session_id"] == nil ||
+		!slices.Contains(schema.Required, "message") {
 		t.Fatalf("request body %+v", op.RequestBody)
 	}
 	if _, ok := op.Responses["200"].Content["text/event-stream"]; !ok {

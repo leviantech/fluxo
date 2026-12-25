@@ -5,6 +5,7 @@ package fluxo
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -37,9 +38,9 @@ func HandleSSE[Req any](fn SSEHandlerFunc[Req]) gin.HandlerFunc {
 	reqType := reflect.TypeOf(reqZero)
 
 	handler := func(ctx *gin.Context) {
-		req, err := bindRequest[Req](ctx)
+		req, err := bindRequest[Req](ctx, settingsOf(ctx).strictJSON)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			respondError(ctx, err)
 			return
 		}
 
@@ -50,11 +51,7 @@ func HandleSSE[Req any](fn SSEHandlerFunc[Req]) gin.HandlerFunc {
 
 		// Errors after the stream is established are pushed as an "error" event.
 		if err := fn(fc, req, stream); err != nil {
-			if httpErr, ok := err.(HTTPError); ok {
-				_ = stream.Send("error", HTTPError{Status: httpErr.Status, Message: httpErr.Message})
-			} else {
-				_ = stream.Send("error", gin.H{"message": fmt.Sprintf("Stream error: %v", err)})
-			}
+			_ = stream.Send("error", streamErrorBody(fc, err))
 		}
 	}
 
@@ -62,6 +59,21 @@ func HandleSSE[Req any](fn SSEHandlerFunc[Req]) gin.HandlerFunc {
 		registerHandlerTypes(handler, reqType, sseResponseType, ct)
 	}
 	return handler
+}
+
+// streamErrorBody returns the data of the "error" event for err. Like
+// DefaultErrorHandler, it keeps the text of an unknown error in the log.
+func streamErrorBody(ctx *Context, err error) any {
+	if handle := settingsOf(ctx.Context).errorHandler; handle != nil {
+		_, body := handle(ctx, err)
+		return body
+	}
+	var httpErr HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr
+	}
+	logError(ctx.Context, "fluxo: event stream failed", err)
+	return gin.H{"message": "Internal server error"}
 }
 
 // SSEStream is a Server-Sent Events connection. All writes are flushed

@@ -42,7 +42,7 @@ func TestSwagger_ContentTypes_Parameters(t *testing.T) {
         B string `form:"b"`
         F *mimeMultipart.FileHeader `form:"file"`
     }
-    cts := sg.detectSwaggerContentTypes(reflect.TypeOf(S{}))
+    cts := detectContentTypes(reflect.TypeOf(S{}))
     // Must contain multipart/form-data
     found := false
     for _, ct := range cts { if ct == "multipart/form-data" { found = true; break } }
@@ -56,6 +56,14 @@ func TestSwagger_ContentTypes_Parameters(t *testing.T) {
     if len(params) == 0 { t.Fatalf("no params") }
 }
 
+// resolve follows a $ref into sg's components.
+func resolve(sg *SwaggerGenerator, s Schema) Schema {
+	if s.Ref == "" {
+		return s
+	}
+	return sg.spec.Components.Schemas[strings.TrimPrefix(s.Ref, "#/components/schemas/")]
+}
+
 func TestSwagger_NestedSlice(t *testing.T) {
 	sg := NewSwaggerGenerator("t", "v")
 	type Item struct {
@@ -65,19 +73,17 @@ func TestSwagger_NestedSlice(t *testing.T) {
 		Items []Item `json:"items"`
 	}
 	
-	schema := sg.generateSchema(reflect.TypeOf(Res{}))
+	schema := resolve(sg, sg.generateSchema(reflect.TypeOf(Res{})))
 	itemsSchema := schema.Properties["items"]
 	if itemsSchema.Type != "array" {
 		t.Fatalf("expected array, got %s", itemsSchema.Type)
 	}
 	
-	// Check if items schema has properties (it should, but current implementation might just say "object")
 	if itemsSchema.Items == nil {
 		t.Fatalf("expected items schema to be non-nil")
 	}
 	
-	// This is where it's expected to fail if the bug exists
-	if itemsSchema.Items.Type == "object" && len(itemsSchema.Items.Properties) == 0 {
+	if item := resolve(sg, *itemsSchema.Items); item.Type != "object" || len(item.Properties) == 0 {
 		t.Errorf("nested slice items have no properties, probably just generic object")
 	}
 }
@@ -107,7 +113,7 @@ func TestSwagger_SchemaTypes(t *testing.T) {
 		Pointer *string `json:"pointer"`
 	}
 
-	schema := sg.generateSchema(reflect.TypeOf(AllTypes{}))
+	schema := resolve(sg, sg.generateSchema(reflect.TypeOf(AllTypes{})))
 	if schema.Properties["int"].Type != "integer" {
 		t.Errorf("expected integer, got %s", schema.Properties["int"].Type)
 	}
@@ -167,7 +173,7 @@ func TestSwagger_Schema_EdgeCases(t *testing.T) {
 			Name string `json:"name"`
 			Next *Node  `json:"next"`
 		}
-		schema := sg.generateSchema(reflect.TypeOf(Node{}))
+		schema := resolve(sg, sg.generateSchema(reflect.TypeOf(Node{})))
 		if schema.Type != "object" {
 			t.Errorf("expected object, got %s", schema.Type)
 		}
@@ -209,7 +215,7 @@ func TestSwagger_Schema_EdgeCases(t *testing.T) {
 
 	t.Run("Non_Struct_Types", func(t *testing.T) {
 		sg := NewSwaggerGenerator("Test", "1.0.0")
-		cts := sg.detectSwaggerContentTypes(reflect.TypeOf(""))
+		cts := detectContentTypes(reflect.TypeOf(""))
 		if len(cts) != 1 || cts[0] != "application/json" {
 			t.Errorf("expected [application/json] for string, got %v", cts)
 		}
@@ -241,7 +247,7 @@ func TestSwagger_Schema_EdgeCases(t *testing.T) {
 			Single *mimeMultipart.FileHeader   `form:"single"`
 			Multi  []*mimeMultipart.FileHeader `form:"multi"`
 		}
-		schema := sg.generateSchema(reflect.TypeOf(FileReq{}))
+		schema := resolve(sg, sg.generateSchema(reflect.TypeOf(FileReq{})))
 		if schema.Properties["single"].Type != "string" || schema.Properties["single"].Format != "binary" {
 			t.Errorf("expected binary string for single, got %s:%s", schema.Properties["single"].Type, schema.Properties["single"].Format)
 		}
@@ -256,7 +262,7 @@ func TestSwagger_Schema_EdgeCases(t *testing.T) {
 			Email string `json:"email" validate:"required,email"`
 			Age   int    `json:"age" validate:"required"`
 		}
-		schema := sg.generateSchema(reflect.TypeOf(ValidatedReq{}))
+		schema := resolve(sg, sg.generateSchema(reflect.TypeOf(ValidatedReq{})))
 		if schema.Properties["email"].Format != "email" {
 			t.Errorf("expected email format, got %s", schema.Properties["email"].Format)
 		}
@@ -370,7 +376,10 @@ func TestSwagger_JSONRouteStaysJSON(t *testing.T) {
 	if _, ok := content["text/event-stream"]; ok {
 		t.Fatalf("JSON route 200 content has text/event-stream: %v", content)
 	}
-	if got := dig(content, "application/json", "schema", "properties", "id", "type"); got != "string" {
+	if got := dig(content, "application/json", "schema", "$ref"); got != "#/components/schemas/itemRes" {
+		t.Fatalf("JSON route 200 schema $ref = %v", got)
+	}
+	if got := dig(spec, "components", "schemas", "itemRes", "properties", "id", "type"); got != "string" {
 		t.Fatalf("JSON route 200 schema id type = %v, want string", got)
 	}
 

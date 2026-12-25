@@ -3,8 +3,6 @@
 package fluxo
 
 import (
-	"fmt"
-	"net/http"
 	"reflect"
 	"sync"
 
@@ -43,25 +41,21 @@ func Handle[Req any, Res any](fn HandlerFunc[Req, Res]) gin.HandlerFunc {
 	resType := reflect.TypeOf(resZero)
 
 	handler := func(ctx *gin.Context) {
-		req, err := bindRequest[Req](ctx)
+		req, err := bindRequest[Req](ctx, settingsOf(ctx).strictJSON)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			respondError(ctx, err)
 			return
 		}
 
 		// Call the handler function
 		res, err := fn(&Context{Context: ctx}, req)
 		if err != nil {
-			if httpErr, ok := err.(HTTPError); ok {
-				ctx.JSON(httpErr.Status, httpErr)
-			} else {
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Internal server error: %v", err)})
-			}
+			respondError(ctx, err)
 			return
 		}
 
-		// Return success response
-		ctx.JSON(http.StatusOK, res)
+		// Return success response, with the status the handler set
+		respond(ctx, res)
 	}
 
 	// Determine content types based on struct tags
@@ -80,9 +74,9 @@ func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 	reqType := reflect.TypeOf(reqZero)
 
 	handler := func(ctx *gin.Context) {
-		req, err := bindRequest[Req](ctx)
+		req, err := bindRequest[Req](ctx, false)
 		if err != nil {
-			ctx.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			respondError(ctx, err)
 			ctx.Abort()
 			return
 		}
@@ -90,11 +84,7 @@ func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 		// Call the middleware function
 		err = fn(&Context{Context: ctx}, req)
 		if err != nil {
-			if httpErr, ok := err.(HTTPError); ok {
-				ctx.JSON(httpErr.Status, httpErr)
-			} else {
-				ctx.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("Internal server error: %v", err)})
-			}
+			respondError(ctx, err)
 			ctx.Abort()
 			return
 		}
