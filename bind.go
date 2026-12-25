@@ -85,12 +85,18 @@ func bindBody(ctx *gin.Context, target any, t reflect.Type, strict bool) error {
 	}
 
 	contentType := ctx.ContentType()
-	if contentType != gin.MIMEPOSTForm && contentType != gin.MIMEMultipartPOSTForm {
-		return bindJSONBody(ctx, target, use, strict)
-	}
-	source := BindForm
-	if contentType == gin.MIMEMultipartPOSTForm {
+	source := BindJSON
+	switch contentType {
+	case gin.MIMEPOSTForm:
+		source = BindForm
+	case gin.MIMEMultipartPOSTForm:
 		source = BindMultipart
+	}
+	if err := bodyLimitError(ctx); err != nil {
+		return newBindError(source, err)
+	}
+	if source == BindJSON {
+		return bindJSONBody(ctx, target, use, strict)
 	}
 
 	if !use.form {
@@ -113,10 +119,11 @@ func bindBody(ctx *gin.Context, target any, t reflect.Type, strict bool) error {
 		}
 		return nil
 	}
+	// Form holds the query too, so that binding tags are checked on both.
 	if err := ctx.Request.ParseForm(); err != nil {
 		return newBindError(source, err)
 	}
-	if err := bindStruct(target, "form", ctx.Request.PostForm, nil); err != nil {
+	if err := bindStruct(target, "form", ctx.Request.Form, nil); err != nil {
 		return newBindError(source, err)
 	}
 	return nil
@@ -173,7 +180,8 @@ func bindJSONBody(ctx *gin.Context, target any, use bodyUse, strict bool) error 
 
 // bindStruct fills the fields of the struct target points to that carry tag.
 func bindStruct(target any, tag string, values map[string][]string, files map[string][]*multipart.FileHeader) error {
-	if _, err := bindTagged(reflect.ValueOf(target).Elem(), tag, values, files); err != nil {
+	v := reflect.ValueOf(target).Elem()
+	if _, err := bindFields(v, boundFields(v.Type(), tag), tag, values, files); err != nil {
 		return err
 	}
 	return checkBindingTags(target)
@@ -183,6 +191,11 @@ func bindStruct(target any, tag string, values map[string][]string, files map[st
 // binding step.
 func checkBindingTags(target any) error {
 	if binding.Validator == nil {
+		return nil
+	}
+	// The validator panics on a pointer to a nil pointer, such as a *[]T
+	// request type left nil by a JSON null.
+	if v := reflect.ValueOf(target).Elem(); v.Kind() == reflect.Pointer && v.IsNil() {
 		return nil
 	}
 	return binding.Validator.ValidateStruct(target)

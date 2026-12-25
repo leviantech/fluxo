@@ -235,7 +235,7 @@ says, and an argument the struct has no field for is rejected.
 
 Rules:
 - The name must match `^[A-Za-z_][A-Za-z0-9_-]{0,63}$` and the description must not be empty; `Define` panics otherwise (or if the function is nil). `Name()` and `Description()` return them.
-- `Serve` behaves like `Handle`: binding or validation failures return 400, errors and `WithErrorHandler` work as described in [Errors and Status Codes](#errors-and-status-codes), and the types appear in OpenAPI. The function receives the request's `context.Context` (see [Context Values](#context-values)). An input that is not a struct or a pointer to one, such as `map[string]any`, is bound from the body only.
+- `Serve` behaves like `Handle`: errors, status codes and `WithErrorHandler` work as described in [Errors and Status Codes](#errors-and-status-codes), and the types appear in OpenAPI. The function receives the request's `context.Context` (see [Context Values](#context-values)). An input that is not a struct or a pointer to one, such as `map[string]any`, is bound from the body only.
 - `Call` validates the input (messages in English) and, if it is invalid, returns an `HTTPError` with status 400 without running the function. Errors from the function are returned unchanged. A pointer-to-struct input is validated too, and a nil pointer is rejected.
 
 Use `Handle` instead when the handler needs `*fluxo.Context`, for example to read

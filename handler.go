@@ -102,54 +102,17 @@ func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 	return handler
 }
 
-// detectContentTypes analyzes struct tags to determine appropriate content types
+// detectContentTypes returns the content types to document for a request body
+// of type reqType, from the fields that bindBody would fill.
 func detectContentTypes(reqType reflect.Type) []string {
-	if reqType == nil || reqType.Kind() != reflect.Struct {
-		return []string{"application/json"}
+	use := bodyUseOf(reqType)
+	switch {
+	case use.file:
+		return []string{"multipart/form-data"}
+	case use.form && use.json:
+		return []string{"application/x-www-form-urlencoded", "application/json"}
+	case use.form:
+		return []string{"application/x-www-form-urlencoded"}
 	}
-
-	var hasJSON, hasForm, hasFile bool
-
-	// Analyze struct fields
-	for i := 0; i < reqType.NumField(); i++ {
-		field := reqType.Field(i)
-
-		// Check for json tags
-		if jsonTag := field.Tag.Get("json"); jsonTag != "" && jsonTag != "-" {
-			hasJSON = true
-		}
-
-		// Check for form tags
-		if formTag := field.Tag.Get("form"); formTag != "" && formTag != "-" {
-			hasForm = true
-		}
-
-		// Check for file upload fields
-		if field.Type.String() == "*multipart.FileHeader" ||
-			field.Type.String() == "[]*multipart.FileHeader" {
-			hasFile = true
-		}
-	}
-
-	// Determine content types based on analysis
-	var contentTypes []string
-
-	if hasFile {
-		// If there are file fields, must use multipart
-		contentTypes = append(contentTypes, "multipart/form-data")
-	} else if hasForm {
-		// If there are form tags, support both form and JSON
-		contentTypes = append(contentTypes, "application/x-www-form-urlencoded")
-		if hasJSON {
-			contentTypes = append(contentTypes, "application/json")
-		}
-	} else if hasJSON {
-		// If only JSON tags, use JSON
-		contentTypes = append(contentTypes, "application/json")
-	} else {
-		// Default to JSON
-		contentTypes = append(contentTypes, "application/json")
-	}
-
-	return contentTypes
+	return []string{"application/json"}
 }

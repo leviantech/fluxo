@@ -50,6 +50,9 @@ func InternalServerError(message string) HTTPError {
 // BindSource tells which part of reading a request failed.
 type BindSource string
 
+// The Bind constants are the values of BindError.Source. BindContentType is a
+// body in a format the request type has no fields for; BindValidation is a
+// request that was read but broke a validate rule.
 const (
 	BindJSON        BindSource = "JSON"
 	BindForm        BindSource = "Form"
@@ -96,7 +99,8 @@ func newBindError(source BindSource, err error) *BindError {
 // response; a nil body sends the status alone. The error is a *BindError when
 // the request could not be read, and otherwise what the handler returned; use
 // errors.As, since it may be wrapped. After an event stream has started the
-// status is ignored and the body is the data of an "error" event.
+// status is ignored and the body is the data of an "error" event, null when
+// the body is nil.
 //
 // The handler replaces DefaultErrorHandler entirely, including its logging.
 type ErrorHandler func(ctx *Context, err error) (status int, body any)
@@ -110,12 +114,24 @@ func DefaultErrorHandler(ctx *Context, err error) (int, any) {
 	if errors.As(err, &bindErr) {
 		return bindErr.Status, gin.H{"error": bindErr.Error()}
 	}
-	var httpErr HTTPError
-	if errors.As(err, &httpErr) {
+	if httpErr, ok := asHTTPError(err); ok {
 		return httpErr.Status, httpErr
 	}
 	logError(ctx.Context, "fluxo: request failed", err)
 	return http.StatusInternalServerError, gin.H{"error": "Internal server error"}
+}
+
+// asHTTPError finds an HTTPError, by value or by pointer, in err's chain.
+func asHTTPError(err error) (HTTPError, bool) {
+	var httpErr HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr, true
+	}
+	var p *HTTPError
+	if errors.As(err, &p) && p != nil {
+		return *p, true
+	}
+	return HTTPError{}, false
 }
 
 func logError(c *gin.Context, msg string, err error) {
@@ -150,9 +166,16 @@ func respondError(c *gin.Context, err error) {
 }
 
 // respond sends res with the status set by the handler, 200 by default. A
-// handler that has written its own response is left alone.
+// handler that has written its own response is left alone, and a redirect,
+// which Gin only writes a body for on GET, is sent without res.
 func respond(c *gin.Context, res any) {
-	if !c.Writer.Written() {
-		c.JSON(c.Writer.Status(), res)
+	if c.Writer.Written() {
+		return
 	}
+	status := c.Writer.Status()
+	if status >= 300 && status < 400 && c.Writer.Header().Get("Location") != "" {
+		c.Writer.WriteHeaderNow()
+		return
+	}
+	c.JSON(status, res)
 }

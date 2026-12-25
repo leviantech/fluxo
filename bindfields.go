@@ -65,7 +65,7 @@ func findBoundFields(t reflect.Type, tag string, parents []reflect.Type) []bound
 			continue
 		}
 		elem := sf.Type
-		if elem.Kind() == reflect.Pointer {
+		for elem.Kind() == reflect.Pointer {
 			elem = elem.Elem()
 		}
 		embedded := sf.Anonymous && elem.Kind() == reflect.Struct
@@ -97,12 +97,8 @@ func findBoundFields(t reflect.Type, tag string, parents []reflect.Type) []bound
 	return fields
 }
 
-// bindTagged fills the tagged fields of the struct v from values and, for a
-// multipart form, files. It reports whether any field was set.
-func bindTagged(v reflect.Value, tag string, values map[string][]string, files map[string][]*multipart.FileHeader) (bool, error) {
-	return bindFields(v, boundFields(v.Type(), tag), tag, values, files)
-}
-
+// bindFields fills fields of the struct v from values and, for a multipart
+// form, files. It reports whether any field was set.
 func bindFields(v reflect.Value, fields []boundField, tag string, values map[string][]string, files map[string][]*multipart.FileHeader) (bool, error) {
 	anySet := false
 	for _, f := range fields {
@@ -146,11 +142,12 @@ func bindField(v reflect.Value, f boundField, tag string, values map[string][]st
 	if v.Kind() != reflect.Pointer {
 		return bindFields(v, f.children, tag, values, files)
 	}
+	nested := boundField{children: f.children}
 	if !v.IsNil() {
-		return bindFields(v.Elem(), f.children, tag, values, files)
+		return bindField(v.Elem(), nested, tag, values, files)
 	}
 	p := reflect.New(v.Type().Elem())
-	set, err := bindFields(p.Elem(), f.children, tag, values, files)
+	set, err := bindField(p.Elem(), nested, tag, values, files)
 	if err == nil && set {
 		v.Set(p)
 	}
@@ -177,6 +174,7 @@ func bindFiles(v reflect.Value, key string, files []*multipart.FileHeader) error
 type bodyUse struct {
 	json bool // has fields for a JSON body
 	form bool // has fields with a form tag, which a query string fills too
+	file bool // has file fields with a form tag
 
 	required bool // WithStrictJSON demands a body
 }
@@ -196,7 +194,33 @@ func bodyUseOf(t reflect.Type) bodyUse {
 		return bodyUse{json: true, required: t != nil && t.Kind() != reflect.Interface}
 	}
 	hasJSON := hasJSONFields(t, nil)
-	return bodyUse{json: hasJSON, form: len(boundFields(t, "form")) > 0, required: hasJSON}
+	formFields := boundFields(t, "form")
+	return bodyUse{json: hasJSON, form: len(formFields) > 0, file: hasFileFields(formFields), required: hasJSON}
+}
+
+func hasFileFields(fields []boundField) bool {
+	for _, f := range fields {
+		if f.key != "" {
+			t := f.holder.Field(0).Type
+			if t.Kind() == reflect.Slice || t.Kind() == reflect.Array {
+				t = t.Elem()
+			}
+			if t.Kind() == reflect.Pointer {
+				t = t.Elem()
+			}
+			if isFileHeader(t) {
+				return true
+			}
+		}
+		if hasFileFields(f.children) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBoundFields(t reflect.Type) bool {
+	return len(boundFields(t, "form"))+len(boundFields(t, "uri"))+len(boundFields(t, "header")) > 0
 }
 
 // hasJSONFields reports whether struct type t has a field meant for a JSON
@@ -225,7 +249,13 @@ func hasJSONFields(t reflect.Type, parents []reflect.Type) bool {
 		case !sf.IsExported():
 		case tag != "":
 			return true
-		case sf.Tag.Get("form") == "" && sf.Tag.Get("uri") == "" && sf.Tag.Get("header") == "":
+		case sf.Tag.Get("form") != "" || sf.Tag.Get("uri") != "" || sf.Tag.Get("header") != "":
+		case elem.Kind() == reflect.Struct && hasBoundFields(elem):
+			// A group of parameters, unless some of its fields are for JSON.
+			if hasJSONFields(elem, parents) {
+				return true
+			}
+		default:
 			return true
 		}
 	}

@@ -5,7 +5,6 @@ package fluxo
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -68,8 +67,7 @@ func streamErrorBody(ctx *Context, err error) any {
 		_, body := handle(ctx, err)
 		return body
 	}
-	var httpErr HTTPError
-	if errors.As(err, &httpErr) {
+	if httpErr, ok := asHTTPError(err); ok {
 		return httpErr
 	}
 	logError(ctx.Context, "fluxo: event stream failed", err)

@@ -88,6 +88,7 @@ type SwaggerGenerator struct {
 	spec        OpenAPISpec
 	pageTitle   string
 	schemaNames map[reflect.Type]string // component name of each named struct
+	openSlices  []reflect.Type          // slice types being described
 }
 
 type SwaggerOption func(*SwaggerGenerator)
@@ -154,6 +155,9 @@ func (sg *SwaggerGenerator) Generate(handlers map[string]handlerInfo) map[string
 
 // generateParameters creates OpenAPI parameters for both query and path parameters
 func (sg *SwaggerGenerator) generateParameters(requestType reflect.Type, path string) []Parameter {
+	if requestType != nil && requestType.Kind() == reflect.Pointer {
+		requestType = requestType.Elem()
+	}
 	if requestType == nil || requestType.Kind() != reflect.Struct {
 		return nil
 	}
@@ -394,6 +398,11 @@ func (sg *SwaggerGenerator) generateSchema(t reflect.Type) Schema {
 	case reflect.Struct:
 		return sg.generateStructSchema(t)
 	case reflect.Slice:
+		if slices.Contains(sg.openSlices, t) { // a slice of itself
+			return Schema{Type: "array", Items: &Schema{}}
+		}
+		sg.openSlices = append(sg.openSlices, t)
+		defer func() { sg.openSlices = sg.openSlices[:len(sg.openSlices)-1] }()
 		it := t.Elem()
 		if it.Kind() == reflect.Ptr {
 			it = it.Elem()
@@ -423,6 +432,9 @@ func (sg *SwaggerGenerator) newSchemaName(t reflect.Type) string {
 		return strings.Trim(schemaNameDisallowed.ReplaceAllString(s, "_"), "_")
 	}
 	name := clean(t.Name())
+	if name == "" { // no character allowed in a component name
+		name = "Schema"
+	}
 	if _, taken := sg.spec.Components.Schemas[name]; !taken {
 		return name
 	}

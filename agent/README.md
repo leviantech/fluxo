@@ -501,7 +501,7 @@ last tool call, and the full error of a failed run. `Stream` returns an
 writes its own handler with `fluxo.HandleSSE`. Two things `Chat` does for you
 then become yours:
 - `Forward` sends each event's `Payload`, so the full error of an `error` event is not sent anywhere. Read `Event.Err` on the way through to log it.
-- `Forward` returns an error when a `Send` fails (the client has gone, or an event's JSON cannot be encoded). Do not return that error from the `HandleSSE` function: `HandleSSE` would send it to the client as `{"message":"Stream error: <error text>"}`, which is not client-safe. Log it, send an `error` event with `GenericErrorMessage`, and return `nil`.
+- `Forward` returns an error when a `Send` fails (the client has gone, or an event's JSON cannot be encoded). Do not return that error from the `HandleSSE` function: `HandleSSE` would send its own `error` event, not in the form of the agent's events, and before core v0.5.0 with the error text, which is not client-safe. Log it, send an `error` event with `GenericErrorMessage`, and return `nil`.
 
 ```go
 app.POST("/support", fluxo.HandleSSE(func(c *fluxo.Context, req fluxoagent.ChatRequest, s *fluxo.SSEStream) error {

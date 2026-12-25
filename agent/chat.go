@@ -235,7 +235,7 @@ func Chat(a *Agent, opts ...ChatOption) gin.HandlerFunc {
 		opt(&cfg)
 	}
 	// The handler never returns an error: fluxo.HandleSSE would send its own
-	// error event, whose text is not client-safe.
+	// error event, in another form than the ones Chat sends.
 	return fluxo.HandleSSE(func(c *fluxo.Context, req ChatRequest, stream *fluxo.SSEStream) error {
 		reported := false
 		report := func(err error) {
@@ -316,11 +316,10 @@ func reportErrors(events iter.Seq[Event], report func(error)) iter.Seq[Event] {
 // also returns nil if events ends without a done or error event.
 //
 // Returning Forward's error from the fluxo.HandleSSE function, as in the
-// example above, makes HandleSSE send its own error event, of the form
-// {"message":"Stream error: <error text>"}, which is not client-safe. A
-// handler that must not expose that text handles the error itself: log it,
-// send an error event with GenericErrorMessage, and return nil. Chat does
-// this.
+// example above, makes HandleSSE send its own error event, whose data is not in
+// the form of this package's events; before core v0.5.0 it also held the error
+// text, which is not client-safe. To avoid both, log the error, send an error
+// event with GenericErrorMessage, and return nil. Chat does this.
 func Forward(stream *fluxo.SSEStream, events iter.Seq[Event]) error {
 	for e := range events {
 		if err := stream.Send(string(e.Kind), e.Payload()); err != nil {

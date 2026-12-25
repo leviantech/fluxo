@@ -71,7 +71,8 @@ func (f *Func[In, Out]) Call(ctx context.Context, in In) (Out, error) {
 //
 // The request is bound from body, query, path and headers into In and
 // validated, with messages in the language of the Accept-Language header;
-// binding or validation failures respond 400 with {"error": "<message>"}.
+// binding or validation failures respond 400, 413 or 415 (see BindError) with
+// {"error": "<message>"}.
 // An In that is neither a struct nor a pointer to a struct (a map, for
 // example) is bound from the body only.
 // The function then runs with the request's context.Context, so values set

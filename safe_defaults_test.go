@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -83,6 +84,12 @@ func TestErrors_WrappedHTTPErrorKeepsStatus(t *testing.T) {
 	expect(t, call{method: "GET", target: "/handle"}.do(app), 404, body)
 	expect(t, call{method: "GET", target: "/mw"}.do(app), 404, body)
 	expect(t, call{method: "GET", target: "/sse"}.do(app), 200, "event: error\ndata: "+body+"\n\n")
+}
+
+func TestErrors_PointerHTTPError(t *testing.T) {
+	app := New()
+	app.GET("/", Handle(func(*Context, struct{}) (any, error) { return nil, &HTTPError{Status: 404, Message: "n"} }))
+	expect(t, call{method: "GET", target: "/"}.do(app), 404, `{"status":404,"message":"n"}`)
 }
 
 func TestErrors_CustomHandler(t *testing.T) {
@@ -491,4 +498,122 @@ func TestSwagger_RequestBodyOnlyWhenRead(t *testing.T) {
 	if len(all) != 2 {
 		t.Fatalf("allOf %v", all)
 	}
+}
+
+// The documented content types are the ones the binder accepts.
+func TestSwagger_ContentTypesMatchTheBinder(t *testing.T) {
+	type untaggedFile struct {
+		File *multipart.FileHeader
+	}
+	type taggedFiles struct {
+		Files []*multipart.FileHeader `form:"files"`
+	}
+	type embedded struct{ embeddedIn }
+	const jsonType, form, multi = "application/json", "application/x-www-form-urlencoded", "multipart/form-data"
+	for _, tc := range []struct {
+		in   any
+		want string
+	}{
+		{untaggedFile{}, jsonType}, {taggedFiles{}, multi}, {embedded{}, form}, {&embeddedIn{}, form},
+		{nameIn{}, jsonType}, {nodeIn{}, form + " " + jsonType}, {map[string]string{}, jsonType}, {nil, jsonType},
+	} {
+		if got := strings.Join(detectContentTypes(reflect.TypeOf(tc.in)), " "); got != tc.want {
+			t.Errorf("%T: got %s, want %s", tc.in, got, tc.want)
+		}
+	}
+}
+
+// --- regressions found in review ---
+
+type treeRes []treeRes
+
+type 用户 struct {
+	A string `json:"a"`
+}
+
+func TestSwagger_RecursiveSliceAndOddNames(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.GET("/tree", Handle(func(*Context, struct{}) (treeRes, error) { return nil, nil }))
+	app.GET("/user", Handle(func(*Context, struct{}) (用户, error) { return 用户{}, nil }))
+	app.GET("/ptr", Handle(func(*Context, *embeddedIn) (string, error) { return "", nil }))
+	spec := fetchOpenAPISpec(t, app)
+	if got := dig(spec, "paths", "/tree", "get", "responses", "200", "content", "application/json", "schema", "type"); got != "array" {
+		t.Fatalf("tree: %v", got)
+	}
+	if got := dig(spec, "paths", "/user", "get", "responses", "200", "content", "application/json", "schema", "$ref"); got != "#/components/schemas/Schema" {
+		t.Fatalf("user: %v", got)
+	}
+	if params, _ := dig(spec, "paths", "/ptr", "get", "parameters").([]any); len(params) != 0 {
+		// embeddedIn has one query parameter.
+		if dig(params[0], "name") != "page" {
+			t.Fatalf("ptr: %v", params)
+		}
+	} else {
+		t.Fatal("ptr: no parameters")
+	}
+}
+
+// Gin checks its binding tags on the form and the query together.
+func TestFields_BindingTagsSeeFormAndQuery(t *testing.T) {
+	type in struct {
+		Tenant string `form:"tenant" binding:"required"`
+		Name   string `form:"name" binding:"required"`
+	}
+	app := New()
+	app.POST("/", Handle(func(_ *Context, in in) (string, error) { return in.Tenant + in.Name, nil }))
+	expect(t, call{method: "POST", target: "/?tenant=a", ctype: gin.MIMEPOSTForm, body: "name=b"}.do(app), 200, `"ab"`)
+}
+
+func TestBody_LimitHitInEarlierMiddleware(t *testing.T) {
+	type in struct {
+		Q string `form:"q"`
+	}
+	app := New().WithMaxBodyBytes(10)
+	app.Use(func(c *gin.Context) { c.PostForm("x") })
+	app.POST("/", Handle(func(_ *Context, in in) (string, error) { return in.Q, nil }))
+	expect(t, call{method: "POST", target: "/", ctype: gin.MIMEPOSTForm, body: "q=1&pad=" + strings.Repeat("a", 100)}.do(app), 413,
+		`{"error":"Form binding failed: http: request body too large"}`)
+	expect(t, call{method: "POST", target: "/", ctype: gin.MIMEPOSTForm, body: "q=1"}.do(app), 200, `"1"`)
+}
+
+func TestStatus_RedirectHasNoJSONBody(t *testing.T) {
+	app := New()
+	app.POST("/", Handle(func(c *Context, _ struct{}) (any, error) { c.Redirect(303, "/x"); return nil, nil }))
+	w := call{method: "POST", target: "/"}.do(app)
+	expect(t, w, 303, "")
+	if w.Header().Get("Location") != "/x" || w.Header().Get("Content-Type") != "" {
+		t.Fatalf("header %v", w.Header())
+	}
+}
+
+func TestBody_NullIntoPointerToSlice(t *testing.T) {
+	app := New()
+	app.POST("/", Handle(func(_ *Context, in *[]int) (bool, error) { return in == nil, nil }))
+	expect(t, call{method: "POST", target: "/", body: "null"}.do(app), 200, "true")
+}
+
+func TestFields_PointerToPointerStruct(t *testing.T) {
+	type in struct {
+		P **embeddedIn
+	}
+	app := New()
+	app.GET("/", Handle(func(_ *Context, in in) (int, error) {
+		if in.P == nil {
+			return 0, nil
+		}
+		return (*in.P).Page, nil
+	}))
+	expect(t, call{method: "GET", target: "/?page=4"}.do(app), 200, "4")
+	expect(t, call{method: "GET", target: "/"}.do(app), 200, "0")
+}
+
+func TestBody_UnreadForNestedHeaderStruct(t *testing.T) {
+	type in struct {
+		Auth struct {
+			T string `header:"X-T"`
+		}
+	}
+	app := New()
+	app.POST("/", Middleware(func(*Context, in) error { return Unauthorized("who") }), Handle(echoName))
+	expect(t, call{method: "POST", target: "/", body: "{bad"}.do(app), 401, `{"status":401,"message":"who"}`)
 }
