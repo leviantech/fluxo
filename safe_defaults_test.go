@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 )
 
 type nameIn struct {
@@ -616,4 +617,163 @@ func TestBody_UnreadForNestedHeaderStruct(t *testing.T) {
 	app := New()
 	app.POST("/", Middleware(func(*Context, in) error { return Unauthorized("who") }), Handle(echoName))
 	expect(t, call{method: "POST", target: "/", body: "{bad"}.do(app), 401, `{"status":401,"message":"who"}`)
+}
+
+type unmarshalIn struct{ v string }
+
+func (u *unmarshalIn) UnmarshalJSON(b []byte) error { u.v = string(b); return nil }
+
+type selfEmbedded struct {
+	*selfEmbedded
+	H string `header:"X-H"`
+}
+
+type innerJSON struct {
+	Name string `json:"name"`
+}
+
+func TestBodyUse(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   any
+		json bool
+	}{
+		{"custom unmarshaler", unmarshalIn{}, true},
+		{"embeds itself", selfEmbedded{}, false},
+		{"embedded JSON fields", struct{ innerJSON }{}, true},
+		{"nothing for JSON", struct {
+			A string `json:"-"`
+			b string
+			H string `header:"X-H"`
+		}{}, false},
+		{"group with a header and a JSON field", struct {
+			Group struct {
+				H    string `header:"X-H"`
+				Name string `json:"name"`
+			}
+		}{}, true},
+	} {
+		if got := bodyUseOf(reflect.TypeOf(tc.in)).json; got != tc.json {
+			t.Errorf("%s: json = %v, want %v", tc.name, got, tc.json)
+		}
+	}
+
+	app := New()
+	app.POST("/", Handle(func(_ *Context, in unmarshalIn) (string, error) { return in.v, nil }))
+	expect(t, call{method: "POST", target: "/", body: `[1]`}.do(app), 200, `"[1]"`)
+}
+
+// A tag with options but no name uses the Go field name, as in Gin.
+func TestFields_TagWithoutName(t *testing.T) {
+	type in struct {
+		Page int `form:",default=3"`
+	}
+	app := New()
+	app.GET("/", Handle(func(_ *Context, in in) (int, error) { return in.Page, nil }))
+	expect(t, call{method: "GET", target: "/"}.do(app), 200, "3")
+	expect(t, call{method: "GET", target: "/?Page=8"}.do(app), 200, "8")
+}
+
+func TestFields_FileSentToAValueField(t *testing.T) {
+	type in struct {
+		Title string `form:"title"`
+	}
+	app := New()
+	app.POST("/", Handle(func(_ *Context, in in) (string, error) { return in.Title, nil }))
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_, _ = mw.CreateFormFile("title", "a.txt")
+	_ = mw.Close()
+	w := call{method: "POST", target: "/", ctype: mw.FormDataContentType(), body: buf.String()}.do(app)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "Multipart binding failed") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+func TestBody_GinJSONSettings(t *testing.T) {
+	type required struct {
+		Name string `json:"name" binding:"required"`
+	}
+	app := New()
+	app.POST("/any", Handle(func(_ *Context, in map[string]any) (string, error) { return fmt.Sprintf("%T", in["n"]), nil }))
+	app.POST("/required", Handle(func(_ *Context, in required) (string, error) { return in.Name, nil }))
+	send := func(path, body string) *httptest.ResponseRecorder {
+		return call{method: "POST", target: path, body: body}.do(app)
+	}
+
+	expect(t, send("/any", `{"n":1}`), 200, `"float64"`)
+	if w := send("/required", "{}"); w.Code != 400 || !strings.Contains(w.Body.String(), "JSON binding failed") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+
+	validator := binding.Validator
+	t.Cleanup(func() { binding.EnableDecoderUseNumber, binding.Validator = false, validator })
+	binding.EnableDecoderUseNumber, binding.Validator = true, nil
+	expect(t, send("/any", `{"n":1}`), 200, `"json.Number"`)
+	expect(t, send("/required", "{}"), 200, `""`)
+}
+
+func TestErrors_BindErrorUnwraps(t *testing.T) {
+	app := New().WithMaxBodyBytes(5).WithErrorHandler(func(c *Context, err error) (int, any) {
+		var tooLarge *http.MaxBytesError
+		if !errors.As(err, &tooLarge) || tooLarge.Limit != 5 {
+			t.Errorf("no MaxBytesError in %v", err)
+		}
+		c.String(413, "own answer")
+		return 500, gin.H{"not": "sent"}
+	})
+	app.POST("/", Handle(echoName))
+	expect(t, call{method: "POST", target: "/", body: `{"name":"long"}`}.do(app), 413, "own answer")
+}
+
+func TestSwagger_CombinedTypes(t *testing.T) {
+	type a struct {
+		A string `json:"a"`
+	}
+	type b struct {
+		B nameIn `json:"b" validate:"required"`
+	}
+	type embedded struct {
+		Up struct {
+			File *multipart.FileHeader `form:"file"`
+		}
+	}
+	app := New().WithSwagger("t", "1")
+	app.POST("/three", Middleware(func(*Context, a) error { return nil }),
+		Middleware(func(*Context, b) error { return nil }), Handle(echoName))
+	app.POST("/file", Handle(func(*Context, embedded) (string, error) { return "", nil }))
+	spec := fetchOpenAPISpec(t, app)
+
+	all, _ := dig(spec, "paths", "/three", "post", "requestBody", "content", "application/json", "schema", "allOf").([]any)
+	if len(all) != 3 {
+		t.Fatalf("allOf %v", all)
+	}
+	field := dig(spec, "components", "schemas", "b", "properties", "b")
+	if ref, _ := dig(field, "allOf").([]any); len(ref) != 1 || dig(field, "description") != "Validation: required" {
+		t.Fatalf("validated reference: %v", field)
+	}
+	if dig(spec, "paths", "/file", "post", "requestBody", "content", "multipart/form-data") == nil {
+		t.Fatal("nested file field is not documented as multipart")
+	}
+}
+
+func TestSwagger_ThreeTypesWithOneName(t *testing.T) {
+	sg := NewSwaggerGenerator("t", "1")
+	var got []string
+	{
+		type Item struct{ _ int }
+		got = append(got, sg.generateSchema(reflect.TypeFor[Item]()).Ref)
+	}
+	{
+		type Item struct{ _ string }
+		got = append(got, sg.generateSchema(reflect.TypeFor[Item]()).Ref)
+	}
+	{
+		type Item struct{ _ bool }
+		got = append(got, sg.generateSchema(reflect.TypeFor[Item]()).Ref)
+	}
+	const ref = "#/components/schemas/"
+	if want := []string{ref + "Item", ref + "fluxo.Item", ref + "fluxo.Item_2"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
 }
