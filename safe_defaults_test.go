@@ -3,6 +3,7 @@
 package fluxo
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -10,13 +11,16 @@ import (
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
@@ -298,6 +302,89 @@ func TestBody_MaxBytes(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 413 || !resp.Close {
 		t.Fatalf("status %d, close %v", resp.StatusCode, resp.Close)
+	}
+}
+
+// rawStatus sends only the head of a request and returns the status line of
+// the answer, or an error when the server waits for the body.
+func rawStatus(t *testing.T, h http.Handler, head string) (string, error) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close() // before srv.Close, which waits for it
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(conn, head); err != nil {
+		t.Fatal(err)
+	}
+	return bufio.NewReader(conn).ReadString('\n')
+}
+
+// A response that does not need the body must not wait for it.
+func TestBody_MaxBytesAnswersBeforeTheBody(t *testing.T) {
+	app := New().WithMaxBodyBytes(1000)
+	app.POST("/", Middleware(func(*Context, struct{}) error { return Unauthorized("no") }), Handle(echoName))
+	for name, head := range map[string]string{
+		"expect 100-continue":  "Expect: 100-continue\r\nContent-Length: 7\r\n\r\n",
+		"large announced body": "Content-Length: 1000000\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			line, err := rawStatus(t, app, "POST / HTTP/1.1\r\nHost: x\r\n"+head)
+			if err != nil || line != "HTTP/1.1 401 Unauthorized\r\n" {
+				t.Fatalf("got %q, %v", line, err)
+			}
+		})
+	}
+}
+
+// A handler that does read the body still gets it, after 100 Continue.
+func TestBody_MaxBytesExpectContinue(t *testing.T) {
+	app := New().WithMaxBodyBytes(1000)
+	app.POST("/", Handle(echoName))
+	line, err := rawStatus(t, app, "POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n")
+	if err != nil || line != "HTTP/1.1 100 Continue\r\n" {
+		t.Fatalf("got %q, %v", line, err)
+	}
+}
+
+// net/http removes the temporary files of a parsed form, which it looks for on
+// the request it created.
+func TestBody_MaxBytesRemovesUploadedFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	countFiles := func() int {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	during := 0
+	app := New().WithMaxBodyBytes(1 << 20)
+	app.POST("/", func(c *gin.Context) {
+		if err := c.Request.ParseMultipartForm(1); err != nil {
+			t.Error(err)
+		}
+		during = countFiles()
+	})
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, _ := mw.CreateFormFile("file", "a.txt")
+	_, _ = part.Write(bytes.Repeat([]byte("a"), 1000))
+	_ = mw.Close()
+	srv := httptest.NewServer(app)
+	resp, err := http.Post(srv.URL, mw.FormDataContentType(), &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	srv.Close() // waits until the request is finished
+	if during == 0 || countFiles() != 0 {
+		t.Fatalf("%d files during the request, %d after it", during, countFiles())
 	}
 }
 

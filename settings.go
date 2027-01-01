@@ -48,8 +48,22 @@ func (s *settings) prepare(c *gin.Context) {
 		w = u.Unwrap()
 	}
 	body := &limitedBody{ReadCloser: http.MaxBytesReader(w, c.Request.Body, s.maxBodyBytes)}
-	c.Request.Body = body
 	c.Set(limitedBodyKey, body)
+
+	// The limit goes on a copy, as in http.MaxBytesHandler: net/http looks at
+	// the body of its own request to tell whether a response may be sent
+	// before the body has arrived.
+	original := c.Request
+	limited := *original
+	limited.Body = body
+	c.Request = &limited
+	// net/http also removes the temporary files of its own request's form.
+	defer func() {
+		if original.MultipartForm == nil {
+			original.MultipartForm = c.Request.MultipartForm
+		}
+	}()
+	c.Next()
 }
 
 // limitedBody remembers that the limit was hit. Whoever read the body first,
