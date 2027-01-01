@@ -50,7 +50,7 @@ func HandleSSE[Req any](fn SSEHandlerFunc[Req]) gin.HandlerFunc {
 
 		// Errors after the stream is established are pushed as an "error" event.
 		if err := fn(fc, req, stream); err != nil {
-			_ = stream.Send("error", streamErrorBody(fc, err))
+			sendStreamError(stream, err)
 		}
 	}
 
@@ -59,6 +59,18 @@ func HandleSSE[Req any](fn SSEHandlerFunc[Req]) gin.HandlerFunc {
 	}
 	return handler
 }
+
+// sendStreamError pushes the "error" event for err.
+func sendStreamError(stream *SSEStream, err error) {
+	payload, encodeErr := json.Marshal(streamErrorBody(stream.ctx, err))
+	if encodeErr != nil {
+		logError(stream.ctx.Context, "fluxo: error event could not be encoded", encodeErr)
+		payload, _ = json.Marshal(internalStreamErrorBody())
+	}
+	_ = stream.SendRaw("error", string(payload))
+}
+
+func internalStreamErrorBody() gin.H { return gin.H{"message": "Internal server error"} }
 
 // streamErrorBody returns the data of the "error" event for err. Like
 // DefaultErrorHandler, it keeps the text of an unknown error in the log.
@@ -71,7 +83,7 @@ func streamErrorBody(ctx *Context, err error) any {
 		return httpErr
 	}
 	logError(ctx.Context, "fluxo: event stream failed", err)
-	return gin.H{"message": "Internal server error"}
+	return internalStreamErrorBody()
 }
 
 // SSEStream is a Server-Sent Events connection. All writes are flushed

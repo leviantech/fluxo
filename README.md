@@ -170,7 +170,7 @@ If the handler writes a response itself, Fluxo adds nothing to it.
 |---|---|
 | Request that cannot be read or is invalid (`*fluxo.BindError`) | 400, 413 or 415 `{"error": "<message>"}` |
 | `fluxo.HTTPError`, also when wrapped with `%w` | its status, `{"status": ..., "message": "..."}` |
-| Any other error | 500 `{"error": "Internal server error"}`; the text goes to `slog` only |
+| Any other error, also a result that cannot be encoded as JSON | 500 `{"error": "Internal server error"}`; the text goes to `slog` only |
 
 `WithErrorHandler` replaces all of this, including the logging, with one function:
 
