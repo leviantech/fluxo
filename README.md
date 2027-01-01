@@ -730,6 +730,7 @@ app.Mount("/legacy", legacy)
 - **Route Groups**: Typed routes registered on an `app.Group`, or on a group nested in it, are listed too. Routes registered before `WithSwagger` are not
 - **SSE Routes**: `HandleSSE` routes are listed with their parameters and a `text/event-stream` 200 response; the shape of the events is not described
 - **Shared Schemas**: Named structs are listed under `components.schemas` and referenced with `$ref`
+- **Custom Encodings**: `time.Time` is a `date-time` string, a type with `MarshalText` a string, and a type with its own `MarshalJSON` is left unconstrained
 - **Complete OpenAPI 3.0 Specification**: Generated automatically from your Go structs
 
 ### Swagger Parameter Examples

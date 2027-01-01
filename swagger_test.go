@@ -6,9 +6,11 @@ import (
     "fmt"
     "net/http"
     "net/http/httptest"
+    "net/netip"
     "reflect"
     "strings"
     "testing"
+    "time"
     mimeMultipart "mime/multipart"
 
     "github.com/gin-gonic/gin"
@@ -557,5 +559,142 @@ func TestSwagger_RouteWithoutLeadingSlash(t *testing.T) {
 	app.GET("items/", Handle(func(*Context, struct{}) (any, error) { return nil, nil }))
 	if got := operations(fetchOpenAPISpec(t, app)); len(got) != 1 {
 		t.Fatalf("got %v", got)
+	}
+}
+
+type jsonByValue struct {
+	Hidden int `json:"hidden"`
+}
+
+func (jsonByValue) MarshalJSON() ([]byte, error) { return []byte(`[1]`), nil }
+
+type jsonByPointer struct {
+	N int `json:"n"`
+}
+
+func (*jsonByPointer) MarshalJSON() ([]byte, error) { return []byte(`"n"`), nil }
+
+type textLevel int
+
+func (textLevel) MarshalText() ([]byte, error) { return []byte("high"), nil }
+
+// redactedIn hides its fields when it is logged, but is read field by field.
+type redactedIn struct {
+	Password string `json:"password" form:"password"`
+}
+
+func (redactedIn) MarshalJSON() ([]byte, error) { return []byte(`"***"`), nil }
+
+// customIn reads and writes a form of its own.
+type customIn struct{ raw string }
+
+func (customIn) MarshalJSON() ([]byte, error)  { return []byte(`"x"`), nil }
+func (c *customIn) UnmarshalJSON(b []byte) error { c.raw = string(b); return nil }
+
+// schemaJSON renders a schema the way the document does.
+func schemaJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestSwagger_CustomEncodings(t *testing.T) {
+	type embedsTime struct {
+		time.Time
+		Extra string `json:"extra"`
+	}
+	const dateTime, text, anything = `{"format":"date-time","type":"string"}`, `{"type":"string"}`, `{}`
+	type res struct {
+		At       time.Time        `json:"at"`
+		AtPtr    *time.Time       `json:"at_ptr"`
+		Times    []time.Time      `json:"times"`
+		Required time.Time        `json:"required" validate:"required"`
+		Embeds   embedsTime       `json:"embeds"`
+		Value    jsonByValue      `json:"value"`
+		Raw      json.RawMessage  `json:"raw"`
+		IP       netip.Addr       `json:"ip"`
+		Level    textLevel        `json:"level"`
+		Levels   []*textLevel     `json:"levels"`
+		Ptr      *jsonByPointer   `json:"ptr"`
+		Elems    []jsonByPointer  `json:"elems"`
+		Plain    jsonByPointer    `json:"plain"`
+	}
+	app := New().WithSwagger("t", "1")
+	app.GET("/", Handle(func(*Context, struct{}) (res, error) { return res{}, nil }))
+	app.GET("/time", Handle(func(*Context, struct{}) (time.Time, error) { return time.Time{}, nil }))
+	spec := fetchOpenAPISpec(t, app)
+	props, _ := dig(spec, "components", "schemas", "res", "properties").(map[string]any)
+	for name, want := range map[string]string{
+		"at": dateTime, "at_ptr": dateTime, "times": `{"items":` + dateTime + `,"type":"array"}`,
+		"required": `{"description":"Validation: required","format":"date-time","type":"string"}`,
+		"embeds":   anything, "value": anything, "raw": anything,
+		"ip": text, "level": text, "levels": `{"items":` + text + `,"type":"array"}`,
+		// encoding/json calls a pointer method only where it can take the address.
+		"ptr": anything, "elems": `{"items":{},"type":"array"}`,
+		"plain": `{"$ref":"#/components/schemas/jsonByPointer"}`,
+	} {
+		if got := schemaJSON(t, props[name]); got != want {
+			t.Errorf("%s: got %s, want %s", name, got, want)
+		}
+	}
+	if got := schemaJSON(t, dig(spec, "paths", "/time", "get", "responses", "200", "content", "application/json", "schema")); got != dateTime {
+		t.Errorf("result: %s", got)
+	}
+}
+
+// Parameters and forms are bound by Gin, which ignores MarshalJSON and
+// MarshalText but does parse times.
+func TestSwagger_CustomEncodingsInParameters(t *testing.T) {
+	type query struct {
+		Level  textLevel   `form:"level"`
+		Levels []textLevel `form:"levels"`
+		Since  time.Time   `form:"since"`
+		Day    *time.Time  `form:"day" time_format:"2006-01-02"`
+		Days   []time.Time `form:"days"`
+	}
+	app := New().WithSwagger("t", "1")
+	app.POST("/", Handle(func(*Context, query) (any, error) { return nil, nil }))
+	spec := fetchOpenAPISpec(t, app)
+	want := map[string]string{
+		"level":  `{"format":"int64","type":"integer"}`,
+		"levels": `{"items":{"format":"int64","type":"integer"},"type":"array"}`,
+		"since":  `{"format":"date-time","type":"string"}`,
+		"day":    `{"type":"string"}`,
+		"days":   `{"items":{"format":"date-time","type":"string"},"type":"array"}`,
+	}
+	params, _ := dig(spec, "paths", "/", "post", "parameters").([]any)
+	if len(params) != len(want) {
+		t.Fatalf("parameters: %v", params)
+	}
+	for _, p := range params {
+		name := dig(p, "name").(string)
+		if got := schemaJSON(t, dig(p, "schema")); got != want[name] {
+			t.Errorf("parameter %s: got %s, want %s", name, got, want[name])
+		}
+		if got := schemaJSON(t, dig(spec, "components", "schemas", "query", "properties", name)); got != want[name] {
+			t.Errorf("form field %s: got %s, want %s", name, got, want[name])
+		}
+	}
+}
+
+// A request body is described by how it is read, not by how it is written.
+func TestSwagger_CustomEncodingsInRequests(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.POST("/redacted", Handle(func(*Context, redactedIn) (any, error) { return nil, nil }))
+	app.POST("/custom", Handle(func(*Context, customIn) (any, error) { return nil, nil }))
+	spec := fetchOpenAPISpec(t, app)
+	schema := func(path, ct string) string {
+		return schemaJSON(t, dig(spec, "paths", path, "post", "requestBody", "content", ct, "schema"))
+	}
+	for _, ct := range []string{"application/json", gin.MIMEPOSTForm} {
+		if got := schema("/redacted", ct); got != `{"$ref":"#/components/schemas/redactedIn"}` {
+			t.Errorf("redacted, %s: %s", ct, got)
+		}
+	}
+	if got := schema("/custom", "application/json"); got != `{}` {
+		t.Errorf("custom: %s", got)
 	}
 }
