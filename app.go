@@ -4,6 +4,7 @@ package fluxo
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -17,6 +18,7 @@ type App struct {
 	swagger       *SwaggerGenerator
 	enableSwagger bool
 	handlers      map[string]handlerInfo // Store handler type information
+	settledRoutes map[string]bool        // routes the OpenAPI document does not take from the router
 	settings      *settings
 }
 
@@ -34,6 +36,7 @@ func New() *App {
 		router:        gin.New(),
 		enableSwagger: false,
 		handlers:      make(map[string]handlerInfo),
+		settledRoutes: make(map[string]bool),
 		settings:      &settings{},
 	}
 	a.router.Use(a.settings.prepare)
@@ -100,7 +103,9 @@ func (a *App) Use(middleware ...gin.HandlerFunc) {
 	a.router.Use(middleware...)
 }
 
-// Group creates a route group with optional middleware
+// Group creates a route group with optional middleware. Typed handlers
+// registered on it, or on a group nested in it, after WithSwagger are added to
+// the OpenAPI document.
 func (a *App) Group(path string, middleware ...gin.HandlerFunc) *gin.RouterGroup {
 	return a.router.Group(path, middleware...)
 }
@@ -127,6 +132,10 @@ func (a *App) Mount(path string, h http.Handler, middleware ...gin.HandlerFunc) 
 	handlers = append(handlers, gin.WrapH(h))
 	a.router.Any(path, handlers...)
 	a.router.Any(path+"/*mountpath", handlers...)
+	for _, method := range documentedMethods {
+		a.settledRoutes[method+":"+path] = true
+		a.settledRoutes[method+":"+path+"/*mountpath"] = true
+	}
 }
 
 func (a *App) Start(addr string) error {
@@ -139,6 +148,9 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // captureHandlerInfo attempts to extract type information from fluxo.Handle wrappers
 func (a *App) captureHandlerInfo(method, path string, handler gin.HandlerFunc) {
+	// BasePath spells the path as the router does, with a leading slash.
+	a.settledRoutes[method+":"+a.router.Group(path).BasePath()] = true
+
 	types := lookupHandlerTypes(handler)
 	if types == nil {
 		return
@@ -152,6 +164,32 @@ func (a *App) captureHandlerInfo(method, path string, handler gin.HandlerFunc) {
 	a.handlers[handlerKey] = info
 }
 
+// documentedMethods are the HTTP methods the OpenAPI document has room for.
+var documentedMethods = []string{
+	http.MethodGet, http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch,
+}
+
+// documentedHandlers returns the routes to document: those registered through
+// the App, and the typed ones registered on a group, which is Gin's own type
+// and tells only the router.
+func (a *App) documentedHandlers() map[string]handlerInfo {
+	handlers := maps.Clone(a.handlers)
+	for _, route := range a.router.Routes() {
+		key := route.Method + ":" + route.Path
+		if a.settledRoutes[key] || !slices.Contains(documentedMethods, route.Method) {
+			continue
+		}
+		types := lookupHandlerTypes(route.HandlerFunc)
+		if types == nil {
+			continue
+		}
+		info := handlerInfo{method: route.Method, path: route.Path}
+		info.add(types)
+		handlers[key] = info
+	}
+	return handlers
+}
+
 // add merges the types of one of the route's handlers into info.
 func (info *handlerInfo) add(types *handlerTypes) {
 	if !slices.Contains(info.reqTypes, types.req) {
@@ -163,8 +201,12 @@ func (info *handlerInfo) add(types *handlerTypes) {
 	info.contentType = types.ct
 }
 
-// WithSwagger enables swagger documentation generation and serves it at /docs
+// WithSwagger enables swagger documentation generation and serves it at /docs.
+// Routes registered before it are not documented.
 func (a *App) WithSwagger(title, version string, opts ...SwaggerOption) *App {
+	for _, route := range a.router.Routes() {
+		a.settledRoutes[route.Method+":"+route.Path] = true
+	}
 	a.enableSwagger = true
 	a.swagger = NewSwaggerGenerator(title, version, opts...)
 	a.EnableSwaggerUI("/docs")
@@ -181,7 +223,7 @@ func (a *App) EnableSwaggerUI(path string) {
 	if _, exists := a.handlers["GET:/openapi.json"]; !exists {
 		a.GET("/openapi.json", func(c *gin.Context) {
 			// Generate the OpenAPI spec dynamically when requested
-			spec := a.swagger.Generate(a.handlers)
+			spec := a.swagger.Generate(a.documentedHandlers())
 			c.JSON(http.StatusOK, spec)
 		})
 	}

@@ -477,3 +477,85 @@ func paramNames(op any) []string {
 	}
 	return names
 }
+
+// operations lists the documented operations with their parameters, and for
+// each body the schema it refers to.
+func operations(spec map[string]any) map[string]string {
+	out := map[string]string{}
+	paths, _ := spec["paths"].(map[string]any)
+	for path, item := range paths {
+		for method, op := range item.(map[string]any) {
+			parts := paramNames(op)
+			parts = append(parts, refs(dig(op, "requestBody"))...)
+			parts = append(parts, refs(dig(op, "responses"))...)
+			out[method+" "+path] = strings.ReplaceAll(strings.Join(parts, " "), "#/components/schemas/", "")
+		}
+	}
+	return out
+}
+
+func TestSwagger_Groups(t *testing.T) {
+	type getIn struct {
+		ID string `uri:"id"`
+	}
+	type item struct {
+		Name string `json:"name"`
+	}
+	get := func() gin.HandlerFunc {
+		return Handle(func(*Context, getIn) (item, error) { return item{}, nil })
+	}
+	header := Middleware(func(*Context, boxQ) error { return nil })
+	inner := Middleware(func(*Context, *boxR) error { return nil })
+	ran := 0
+	plain := func(*gin.Context) { ran++ }
+
+	app := New()
+	before := app.Group("/before")
+	before.GET("/:id", get())
+	app.WithSwagger("t", "1")
+	app.Use(plain, Middleware(func(*Context, sseHdr) error { return nil }))
+
+	app.GET("/app/:id", header, get())
+	v1 := app.Group("/v1", header)
+	v1.Use(plain)
+	v1.GET("/items/:id", get())
+	v1.POST("/items", plain, Handle(func(*Context, *item) (item, error) { return item{}, nil }))
+	v1.Any("/any", Handle(func(*Context, struct{}) (item, error) { return item{}, nil }))
+	admin := v1.Group("/admin", inner)
+	admin.DELETE("/items/:id", get())
+	admin.GET("/events", HandleSSE(func(*Context, sseQ, *SSEStream) error { return nil }))
+	before.GET("/after/:id", get())
+
+	app.Group("/plain").GET("/", plain)
+	app.Mount("/mounted", http.NotFoundHandler(), header)
+
+	want := map[string]string{
+		"get /app/:id":               "X-Q id item",
+		"get /v1/items/:id":          "id item",
+		"post /v1/items":             "item item",
+		"get /v1/any":                "item",
+		"post /v1/any":               "item",
+		"put /v1/any":                "item",
+		"patch /v1/any":              "item",
+		"delete /v1/any":             "item",
+		"delete /v1/admin/items/:id": "id item",
+		"get /v1/admin/events":       "topic",
+		"get /before/after/:id":      "id item",
+	}
+	if got := operations(fetchOpenAPISpec(t, app)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	if ran != 0 { // describing the routes must not run their handlers
+		t.Fatalf("plain middleware ran %d times", ran)
+	}
+}
+
+// Gin adds a missing leading slash, so a path may be known under two
+// spellings.
+func TestSwagger_RouteWithoutLeadingSlash(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.GET("items/", Handle(func(*Context, struct{}) (any, error) { return nil, nil }))
+	if got := operations(fetchOpenAPISpec(t, app)); len(got) != 1 {
+		t.Fatalf("got %v", got)
+	}
+}
