@@ -727,7 +727,7 @@ app.Mount("/legacy", legacy)
 - **Smart Content-Type Detection**: Automatically detects JSON, Form, and Multipart content types
 - **Proper Parameter Documentation**: GET requests show query/path parameters, POST requests show request bodies
 - **Full Validation Rules**: All `validate:"..."` tags are documented in the schema
-- **Route Groups**: Typed routes registered on an `app.Group`, or on a group nested in it, are listed too. Routes registered before `WithSwagger` are not
+- **Route Groups**: Typed routes registered on an `app.Group`, or on a group nested in it, are listed too. Parameters read by typed middleware of the group are not listed, and neither are routes registered before `WithSwagger`
 - **SSE Routes**: `HandleSSE` routes are listed with their parameters and a `text/event-stream` 200 response; the shape of the events is not described
 - **Shared Schemas**: Named structs are listed under `components.schemas` and referenced with `$ref`
 - **Custom Encodings**: `time.Time` is a `date-time` string, a type with `MarshalText` a string, and a type with its own `MarshalJSON` is left unconstrained
