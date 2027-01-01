@@ -685,6 +685,7 @@ func TestSwagger_CustomEncodingsInRequests(t *testing.T) {
 	app := New().WithSwagger("t", "1")
 	app.POST("/redacted", Handle(func(*Context, redactedIn) (any, error) { return nil, nil }))
 	app.POST("/custom", Handle(func(*Context, customIn) (any, error) { return nil, nil }))
+	app.POST("/any", Handle(func(*Context, any) (any, error) { return nil, nil }))
 	spec := fetchOpenAPISpec(t, app)
 	schema := func(path, ct string) string {
 		return schemaJSON(t, dig(spec, "paths", path, "post", "requestBody", "content", ct, "schema"))
@@ -696,5 +697,8 @@ func TestSwagger_CustomEncodingsInRequests(t *testing.T) {
 	}
 	if got := schema("/custom", "application/json"); got != `{}` {
 		t.Errorf("custom: %s", got)
+	}
+	if got := schema("/any", "application/json"); got != `{"type":"object"}` {
+		t.Errorf("any: %s", got)
 	}
 }
