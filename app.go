@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -138,8 +139,8 @@ func (a *App) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // captureHandlerInfo attempts to extract type information from fluxo.Handle wrappers
 func (a *App) captureHandlerInfo(method, path string, handler gin.HandlerFunc) {
-	reqType, resType, ct, ok := lookupHandlerTypes(handler)
-	if !ok {
+	types := lookupHandlerTypes(handler)
+	if types == nil {
 		return
 	}
 	handlerKey := fmt.Sprintf("%s:%s", method, path)
@@ -147,26 +148,19 @@ func (a *App) captureHandlerInfo(method, path string, handler gin.HandlerFunc) {
 	info := a.handlers[handlerKey]
 	info.method = method
 	info.path = path
-
-	// Add request type if not already present
-	found := false
-	for _, rt := range info.reqTypes {
-		if rt == reqType {
-			found = true
-			break
-		}
-	}
-	if !found {
-		info.reqTypes = append(info.reqTypes, reqType)
-	}
-
-	if resType != nil {
-		info.resType = resType
-	}
-	if ct != "" {
-		info.contentType = ct
-	}
+	info.add(types)
 	a.handlers[handlerKey] = info
+}
+
+// add merges the types of one of the route's handlers into info.
+func (info *handlerInfo) add(types *handlerTypes) {
+	if !slices.Contains(info.reqTypes, types.req) {
+		info.reqTypes = append(info.reqTypes, types.req)
+	}
+	if types.res != nil {
+		info.resType = types.res
+	}
+	info.contentType = types.ct
 }
 
 // WithSwagger enables swagger documentation generation and serves it at /docs

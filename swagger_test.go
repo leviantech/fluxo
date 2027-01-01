@@ -1,6 +1,7 @@
 package fluxo
 
 import (
+    "context"
     "encoding/json"
     "fmt"
     "net/http"
@@ -406,4 +407,73 @@ func TestSwagger_SSERouteResponseShape(t *testing.T) {
 	if got := dig(spec, "paths", "/events", "get", "responses", "200", "content", "text/event-stream", "schema", "type"); got != "string" {
 		t.Fatalf("200 text/event-stream schema type = %v, want string", got)
 	}
+}
+
+type boxA struct {
+	A string `json:"a"`
+}
+type boxB struct {
+	B int `json:"b"`
+}
+type boxQ struct {
+	Q string `header:"X-Q"`
+}
+type boxR struct {
+	R string `header:"X-R"`
+}
+
+// Instantiations with types of the same shape share their code, so the code
+// address does not tell their handlers apart.
+func TestSwagger_HandlersInVariables(t *testing.T) {
+	type okA struct {
+		X string `json:"x"`
+	}
+	type okB struct {
+		X string `json:"x"`
+	}
+	app := New().WithSwagger("t", "1")
+	h1 := Handle(func(*Context, *boxA) (okA, error) { return okA{}, nil })
+	h2 := Handle(func(*Context, *boxB) (okB, error) { return okB{}, nil })
+	s1 := Serve(Define("s1", "d", func(context.Context, *boxA) (okA, error) { return okA{}, nil }))
+	s2 := Serve(Define("s2", "d", func(context.Context, *boxB) (okB, error) { return okB{}, nil }))
+	m1 := Middleware(func(*Context, *boxQ) error { return nil })
+	m2 := Middleware(func(*Context, *boxR) error { return nil })
+	e1 := HandleSSE(func(*Context, *boxQ, *SSEStream) error { return nil })
+	e2 := HandleSSE(func(*Context, *boxR, *SSEStream) error { return nil })
+	app.POST("/h1", m1, h1)
+	app.POST("/h2", m2, h2)
+	app.POST("/s1", s1)
+	app.POST("/s2", s2)
+	app.GET("/e1", e1)
+	app.GET("/e2", e2)
+
+	spec := fetchOpenAPISpec(t, app)
+	for path, want := range map[string]string{"/h1": "boxA okA X-Q", "/s1": "boxA okA", "/h2": "boxB okB X-R", "/s2": "boxB okB"} {
+		op := dig(spec, "paths", path, "post")
+		got := []string{}
+		for _, v := range []any{dig(op, "requestBody", "content"), dig(op, "responses", "200", "content")} {
+			ref, _ := dig(v, "application/json", "schema", "$ref").(string)
+			got = append(got, strings.TrimPrefix(ref, "#/components/schemas/"))
+		}
+		got = append(got, paramNames(op)...)
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s: got %v, want %s", path, got, want)
+		}
+	}
+	for path, want := range map[string]string{"/e1": "X-Q", "/e2": "X-R"} {
+		if got := strings.Join(paramNames(dig(spec, "paths", path, "get")), " "); got != want {
+			t.Errorf("%s: got %s, want %s", path, got, want)
+		}
+	}
+}
+
+// paramNames lists the parameters of an operation in their order.
+func paramNames(op any) []string {
+	params, _ := dig(op, "parameters").([]any)
+	names := []string{}
+	for _, p := range params {
+		name, _ := dig(p, "name").(string)
+		names = append(names, name)
+	}
+	return names
 }

@@ -9,38 +9,74 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type typesPair struct {
+type HandlerFunc[Req any, Res any] func(ctx *Context, req Req) (Res, error)
+
+type MiddlewareFunc[Req any] func(ctx *Context, req Req) error
+
+// handlerTypes is what a typed handler contributes to the OpenAPI document.
+// res is nil for a middleware.
+type handlerTypes struct {
 	req reflect.Type
 	res reflect.Type
 	ct  string
 }
 
-type HandlerFunc[Req any, Res any] func(ctx *Context, req Req) (Res, error)
-
-type MiddlewareFunc[Req any] func(ctx *Context, req Req) error
-
-var handlerTypeRegistry sync.Map
-
-func registerHandlerTypes(h gin.HandlerFunc, req, res reflect.Type, ct string) {
-	handlerTypeRegistry.Store(reflect.ValueOf(h).Pointer(), typesPair{req: req, res: res, ct: ct})
+func newHandlerTypes(req, res reflect.Type) *handlerTypes {
+	cts := detectContentTypes(req)
+	return &handlerTypes{req: req, res: res, ct: cts[len(cts)-1]}
 }
 
-func lookupHandlerTypes(h gin.HandlerFunc) (reflect.Type, reflect.Type, string, bool) {
-	if v, ok := handlerTypeRegistry.Load(reflect.ValueOf(h).Pointer()); ok {
-		p := v.(typesPair)
-		return p.req, p.res, p.ct, true
+// typedHandlerCode holds the code addresses of the handlers made by this
+// package. An address identifies the code but not the handler: instantiations
+// of a generic function with types of the same shape share it. So it only
+// tells that a handler can be asked for its types.
+var typedHandlerCode sync.Map
+
+func registerTypedHandler(h gin.HandlerFunc) {
+	typedHandlerCode.Store(reflect.ValueOf(h).Pointer(), struct{}{})
+}
+
+// typesQuestionKey is set on a context without a request to ask a typed
+// handler for its types instead of running it.
+type typesQuestionKey struct{}
+
+// lookupHandlerTypes returns the types of h, or nil when h is not a typed
+// handler; such an h is not called.
+func lookupHandlerTypes(h gin.HandlerFunc) *handlerTypes {
+	if _, typed := typedHandlerCode.Load(reflect.ValueOf(h).Pointer()); !typed {
+		return nil
 	}
-	return nil, nil, "", false
+	var answer *handlerTypes
+	c := &gin.Context{}
+	c.Set(typesQuestionKey{}, &answer)
+	h(c)
+	return answer
+}
+
+// asked answers lookupHandlerTypes and reports whether c came from it. Every
+// typed handler calls it first and returns when it is true.
+func (t *handlerTypes) asked(c *gin.Context) bool {
+	return c.Request == nil && t.answer(c)
+}
+
+func (t *handlerTypes) answer(c *gin.Context) bool {
+	v, ok := c.Get(typesQuestionKey{})
+	if ok {
+		*v.(**handlerTypes) = t
+	}
+	return ok
 }
 
 // Handle creates a type-safe handler using gin's native functionality with automatic content-type detection
 func Handle[Req any, Res any](fn HandlerFunc[Req, Res]) gin.HandlerFunc {
 	var reqZero Req
 	var resZero Res
-	reqType := reflect.TypeOf(reqZero)
-	resType := reflect.TypeOf(resZero)
+	types := newHandlerTypes(reflect.TypeOf(reqZero), reflect.TypeOf(resZero))
 
 	handler := func(ctx *gin.Context) {
+		if types.asked(ctx) {
+			return
+		}
 		req, err := bindRequest[Req](ctx, settingsOf(ctx).strictJSON)
 		if err != nil {
 			respondError(ctx, err)
@@ -58,22 +94,19 @@ func Handle[Req any, Res any](fn HandlerFunc[Req, Res]) gin.HandlerFunc {
 		respond(ctx, res)
 	}
 
-	// Determine content types based on struct tags
-	contentTypes := detectContentTypes(reqType)
-
-	// Register handler types for each detected content type
-	for _, ct := range contentTypes {
-		registerHandlerTypes(handler, reqType, resType, ct)
-	}
+	registerTypedHandler(handler)
 	return handler
 }
 
 // Middleware creates a type-safe middleware using gin's native functionality with automatic content-type detection
 func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 	var reqZero Req
-	reqType := reflect.TypeOf(reqZero)
+	types := newHandlerTypes(reflect.TypeOf(reqZero), nil)
 
 	handler := func(ctx *gin.Context) {
+		if types.asked(ctx) {
+			return
+		}
 		req, err := bindRequest[Req](ctx, false)
 		if err != nil {
 			respondError(ctx, err)
@@ -92,13 +125,7 @@ func Middleware[Req any](fn MiddlewareFunc[Req]) gin.HandlerFunc {
 		ctx.Next()
 	}
 
-	// Determine content types based on struct tags
-	contentTypes := detectContentTypes(reqType)
-
-	// Register middleware types for each detected content type (use nil for response type)
-	for _, ct := range contentTypes {
-		registerHandlerTypes(handler, reqType, nil, ct)
-	}
+	registerTypedHandler(handler)
 	return handler
 }
 

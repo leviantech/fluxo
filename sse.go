@@ -34,9 +34,12 @@ type SSEHandlerFunc[Req any] func(ctx *Context, req Req, stream *SSEStream) erro
 // select on stream.Done() to react to client disconnects.
 func HandleSSE[Req any](fn SSEHandlerFunc[Req]) gin.HandlerFunc {
 	var reqZero Req
-	reqType := reflect.TypeOf(reqZero)
+	types := newHandlerTypes(reflect.TypeOf(reqZero), sseResponseType)
 
 	handler := func(ctx *gin.Context) {
+		if types.asked(ctx) {
+			return
+		}
 		req, err := bindRequest[Req](ctx, settingsOf(ctx).strictJSON)
 		if err != nil {
 			respondError(ctx, err)
@@ -54,9 +57,7 @@ func HandleSSE[Req any](fn SSEHandlerFunc[Req]) gin.HandlerFunc {
 		}
 	}
 
-	for _, ct := range detectContentTypes(reqType) {
-		registerHandlerTypes(handler, reqType, sseResponseType, ct)
-	}
+	registerTypedHandler(handler)
 	return handler
 }
 
