@@ -3,6 +3,7 @@
 package fluxo
 
 import (
+	"encoding"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -12,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -181,7 +183,7 @@ func (sg *SwaggerGenerator) generateParameters(requestType reflect.Type, path st
 				Name:     paramName,
 				In:       "path",
 				Required: true, // Path parameters are always required
-				Schema:   sg.generateSchema(field.Type),
+				Schema:   sg.generateBoundSchema(field),
 			}
 
 			parameters = append(parameters, param)
@@ -199,7 +201,7 @@ func (sg *SwaggerGenerator) generateParameters(requestType reflect.Type, path st
 				Name:     paramName,
 				In:       "header",
 				Required: false,
-				Schema:   sg.generateSchema(field.Type),
+				Schema:   sg.generateBoundSchema(field),
 			}
 
 			// Check if field is required based on validation tags
@@ -229,7 +231,7 @@ func (sg *SwaggerGenerator) generateParameters(requestType reflect.Type, path st
 				Name:     paramName,
 				In:       "query",
 				Required: false, // Query params are typically optional
-				Schema:   sg.generateSchema(field.Type),
+				Schema:   sg.generateBoundSchema(field),
 			}
 
 			// Check if field is required based on validation tags
@@ -354,8 +356,8 @@ func (sg *SwaggerGenerator) generateRequestBody(requestTypes []reflect.Type) *Re
 		if bodyUseOf(rt).none() {
 			continue
 		}
-		schema := sg.generateSchema(rt)
 		for _, ct := range detectContentTypes(rt) {
+			schema := sg.generateBodySchema(rt, ct)
 			existing, exists := content[ct]
 			switch {
 			case !exists:
@@ -374,10 +376,69 @@ func (sg *SwaggerGenerator) generateRequestBody(requestTypes []reflect.Type) *Re
 	return &RequestBody{Description: "Request body", Content: content, Required: true}
 }
 
+var (
+	timeType            = reflect.TypeFor[time.Time]()
+	jsonMarshalerType   = reflect.TypeFor[json.Marshaler]()
+	textMarshalerType   = reflect.TypeFor[encoding.TextMarshaler]()
+	textUnmarshalerType = reflect.TypeFor[encoding.TextUnmarshaler]()
+)
+
+func isTime(t reflect.Type) bool {
+	return t == timeType || t == reflect.PointerTo(timeType)
+}
+
+// generateSchema describes the JSON that encoding/json writes for t. A type
+// with its own MarshalJSON may write anything.
 func (sg *SwaggerGenerator) generateSchema(t reflect.Type) Schema {
-	if t == nil {
+	switch {
+	case t == nil:
 		return Schema{Type: "object"}
+	case isTime(t):
+		return Schema{Type: "string", Format: "date-time"}
+	case t.Implements(jsonMarshalerType):
+		return Schema{}
+	case t.Implements(textMarshalerType):
+		return Schema{Type: "string"}
 	}
+	return sg.describeType(t, sg.generateSchema)
+}
+
+// generateBodySchema describes the request type t as it is read from a body
+// of content type ct. MarshalJSON alone, used for example to hide a password
+// in logs, does not change that.
+func (sg *SwaggerGenerator) generateBodySchema(t reflect.Type, ct string) Schema {
+	if t == nil {
+		return sg.generateSchema(t)
+	}
+	p := t
+	if p.Kind() != reflect.Pointer {
+		p = reflect.PointerTo(t)
+	}
+	if ct == "application/json" && (p.Implements(jsonUnmarshalerType) || p.Implements(textUnmarshalerType)) {
+		return sg.generateSchema(p)
+	}
+	return sg.describeType(t, sg.generateSchema)
+}
+
+// generateBoundSchema describes a field that Gin fills from a parameter or a
+// form. Gin parses times and otherwise goes by the kind of the field.
+func (sg *SwaggerGenerator) generateBoundSchema(field reflect.StructField) Schema {
+	var describe func(t reflect.Type) Schema
+	describe = func(t reflect.Type) Schema {
+		if !isTime(t) {
+			return sg.describeType(t, describe)
+		}
+		if field.Tag.Get("time_format") != "" {
+			return Schema{Type: "string"}
+		}
+		return Schema{Type: "string", Format: "date-time"}
+	}
+	return describe(field.Type)
+}
+
+// describeType describes t by its kind, using elem for the elements of a
+// slice.
+func (sg *SwaggerGenerator) describeType(t reflect.Type, elem func(reflect.Type) Schema) Schema {
 	if t.Kind() == reflect.Ptr {
 		t = t.Elem()
 	}
@@ -410,7 +471,10 @@ func (sg *SwaggerGenerator) generateSchema(t reflect.Type) Schema {
 		if isFileHeader(it) {
 			return Schema{Type: "array", Items: &Schema{Type: "string", Format: "binary"}}
 		}
-		itemSchema := sg.generateSchema(it)
+		if it.Kind() != reflect.Pointer {
+			it = reflect.PointerTo(it) // an element is addressable, so its pointer methods count
+		}
+		itemSchema := elem(it)
 		return Schema{Type: "array", Items: &itemSchema}
 	default:
 		return Schema{Type: "object"}
@@ -477,6 +541,7 @@ func (sg *SwaggerGenerator) describeStruct(t reflect.Type) Schema {
 
 		// Try to get field name from json tag first, then form tag
 		fieldName := ""
+		bound := false
 		jsonTag := field.Tag.Get("json")
 		formTag := field.Tag.Get("form")
 
@@ -484,13 +549,19 @@ func (sg *SwaggerGenerator) describeStruct(t reflect.Type) Schema {
 			fieldName = strings.Split(jsonTag, ",")[0]
 		} else if formTag != "" && formTag != "-" {
 			fieldName = strings.Split(formTag, ",")[0]
+			bound = true
 		}
 
 		if fieldName == "" {
 			continue
 		}
 
-		fieldSchema := sg.generateSchema(field.Type)
+		var fieldSchema Schema
+		if bound {
+			fieldSchema = sg.generateBoundSchema(field)
+		} else {
+			fieldSchema = sg.generateSchema(field.Type)
+		}
 
 		// Add validation info
 		if validateTag := field.Tag.Get("validate"); validateTag != "" {

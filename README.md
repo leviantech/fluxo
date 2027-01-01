@@ -170,7 +170,7 @@ If the handler writes a response itself, Fluxo adds nothing to it.
 |---|---|
 | Request that cannot be read or is invalid (`*fluxo.BindError`) | 400, 413 or 415 `{"error": "<message>"}` |
 | `fluxo.HTTPError`, also when wrapped with `%w` | its status, `{"status": ..., "message": "..."}` |
-| Any other error | 500 `{"error": "Internal server error"}`; the text goes to `slog` only |
+| Any other error, also a result that cannot be encoded as JSON | 500 `{"error": "Internal server error"}`; the text goes to `slog` only |
 
 `WithErrorHandler` replaces all of this, including the logging, with one function:
 
@@ -727,8 +727,10 @@ app.Mount("/legacy", legacy)
 - **Smart Content-Type Detection**: Automatically detects JSON, Form, and Multipart content types
 - **Proper Parameter Documentation**: GET requests show query/path parameters, POST requests show request bodies
 - **Full Validation Rules**: All `validate:"..."` tags are documented in the schema
+- **Route Groups**: Typed routes registered on an `app.Group`, or on a group nested in it, are listed too. Parameters read by typed middleware of the group are not listed, and neither are routes registered before `WithSwagger`
 - **SSE Routes**: `HandleSSE` routes are listed with their parameters and a `text/event-stream` 200 response; the shape of the events is not described
 - **Shared Schemas**: Named structs are listed under `components.schemas` and referenced with `$ref`
+- **Custom Encodings**: `time.Time` is a `date-time` string, a type with `MarshalText` a string, and a type with its own `MarshalJSON` is left unconstrained
 - **Complete OpenAPI 3.0 Specification**: Generated automatically from your Go structs
 
 ### Swagger Parameter Examples

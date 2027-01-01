@@ -1,13 +1,16 @@
 package fluxo
 
 import (
+    "context"
     "encoding/json"
     "fmt"
     "net/http"
     "net/http/httptest"
+    "net/netip"
     "reflect"
     "strings"
     "testing"
+    "time"
     mimeMultipart "mime/multipart"
 
     "github.com/gin-gonic/gin"
@@ -405,5 +408,297 @@ func TestSwagger_SSERouteResponseShape(t *testing.T) {
 	}
 	if got := dig(spec, "paths", "/events", "get", "responses", "200", "content", "text/event-stream", "schema", "type"); got != "string" {
 		t.Fatalf("200 text/event-stream schema type = %v, want string", got)
+	}
+}
+
+type boxA struct {
+	A string `json:"a"`
+}
+type boxB struct {
+	B int `json:"b"`
+}
+type boxQ struct {
+	Q string `header:"X-Q"`
+}
+type boxR struct {
+	R string `header:"X-R"`
+}
+
+// Instantiations with types of the same shape share their code, so the code
+// address does not tell their handlers apart.
+func TestSwagger_HandlersInVariables(t *testing.T) {
+	type okA struct {
+		X string `json:"x"`
+	}
+	type okB struct {
+		X string `json:"x"`
+	}
+	app := New().WithSwagger("t", "1")
+	h1 := Handle(func(*Context, *boxA) (okA, error) { return okA{}, nil })
+	h2 := Handle(func(*Context, *boxB) (okB, error) { return okB{}, nil })
+	s1 := Serve(Define("s1", "d", func(context.Context, *boxA) (okA, error) { return okA{}, nil }))
+	s2 := Serve(Define("s2", "d", func(context.Context, *boxB) (okB, error) { return okB{}, nil }))
+	m1 := Middleware(func(*Context, *boxQ) error { return nil })
+	m2 := Middleware(func(*Context, *boxR) error { return nil })
+	e1 := HandleSSE(func(*Context, *boxQ, *SSEStream) error { return nil })
+	e2 := HandleSSE(func(*Context, *boxR, *SSEStream) error { return nil })
+	app.POST("/h1", m1, h1)
+	app.POST("/h2", m2, h2)
+	app.POST("/s1", s1)
+	app.POST("/s2", s2)
+	app.GET("/e1", e1)
+	app.GET("/e2", e2)
+
+	spec := fetchOpenAPISpec(t, app)
+	for path, want := range map[string]string{"/h1": "boxA okA X-Q", "/s1": "boxA okA", "/h2": "boxB okB X-R", "/s2": "boxB okB"} {
+		op := dig(spec, "paths", path, "post")
+		got := []string{}
+		for _, v := range []any{dig(op, "requestBody", "content"), dig(op, "responses", "200", "content")} {
+			ref, _ := dig(v, "application/json", "schema", "$ref").(string)
+			got = append(got, strings.TrimPrefix(ref, "#/components/schemas/"))
+		}
+		got = append(got, paramNames(op)...)
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s: got %v, want %s", path, got, want)
+		}
+	}
+	for path, want := range map[string]string{"/e1": "X-Q", "/e2": "X-R"} {
+		if got := strings.Join(paramNames(dig(spec, "paths", path, "get")), " "); got != want {
+			t.Errorf("%s: got %s, want %s", path, got, want)
+		}
+	}
+}
+
+// paramNames lists the parameters of an operation in their order.
+func paramNames(op any) []string {
+	params, _ := dig(op, "parameters").([]any)
+	names := []string{}
+	for _, p := range params {
+		name, _ := dig(p, "name").(string)
+		names = append(names, name)
+	}
+	return names
+}
+
+// operations lists the documented operations with their parameters, and for
+// each body the schema it refers to.
+func operations(spec map[string]any) map[string]string {
+	out := map[string]string{}
+	paths, _ := spec["paths"].(map[string]any)
+	for path, item := range paths {
+		for method, op := range item.(map[string]any) {
+			parts := paramNames(op)
+			parts = append(parts, refs(dig(op, "requestBody"))...)
+			parts = append(parts, refs(dig(op, "responses"))...)
+			out[method+" "+path] = strings.ReplaceAll(strings.Join(parts, " "), "#/components/schemas/", "")
+		}
+	}
+	return out
+}
+
+func TestSwagger_Groups(t *testing.T) {
+	type getIn struct {
+		ID string `uri:"id"`
+	}
+	type item struct {
+		Name string `json:"name"`
+	}
+	get := func() gin.HandlerFunc {
+		return Handle(func(*Context, getIn) (item, error) { return item{}, nil })
+	}
+	header := Middleware(func(*Context, boxQ) error { return nil })
+	inner := Middleware(func(*Context, *boxR) error { return nil })
+	ran := 0
+	plain := func(*gin.Context) { ran++ }
+
+	app := New()
+	before := app.Group("/before")
+	before.GET("/:id", get())
+	app.WithSwagger("t", "1")
+	app.Use(plain, Middleware(func(*Context, sseHdr) error { return nil }))
+
+	app.GET("/app/:id", header, get())
+	v1 := app.Group("/v1", header)
+	v1.Use(plain)
+	v1.GET("/items/:id", get())
+	v1.POST("/items", plain, Handle(func(*Context, *item) (item, error) { return item{}, nil }))
+	v1.Any("/any", Handle(func(*Context, struct{}) (item, error) { return item{}, nil }))
+	admin := v1.Group("/admin", inner)
+	admin.DELETE("/items/:id", get())
+	admin.GET("/events", HandleSSE(func(*Context, sseQ, *SSEStream) error { return nil }))
+	before.GET("/after/:id", get())
+
+	app.Group("/plain").GET("/", plain)
+	app.Mount("/mounted", http.NotFoundHandler(), header)
+
+	want := map[string]string{
+		"get /app/:id":               "X-Q id item",
+		"get /v1/items/:id":          "id item",
+		"post /v1/items":             "item item",
+		"get /v1/any":                "item",
+		"post /v1/any":               "item",
+		"put /v1/any":                "item",
+		"patch /v1/any":              "item",
+		"delete /v1/any":             "item",
+		"delete /v1/admin/items/:id": "id item",
+		"get /v1/admin/events":       "topic",
+		"get /before/after/:id":      "id item",
+	}
+	if got := operations(fetchOpenAPISpec(t, app)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got  %v\nwant %v", got, want)
+	}
+	if ran != 0 { // describing the routes must not run their handlers
+		t.Fatalf("plain middleware ran %d times", ran)
+	}
+}
+
+// Gin adds a missing leading slash, so a path may be known under two
+// spellings.
+func TestSwagger_RouteWithoutLeadingSlash(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.GET("items/", Handle(func(*Context, struct{}) (any, error) { return nil, nil }))
+	if got := operations(fetchOpenAPISpec(t, app)); len(got) != 1 {
+		t.Fatalf("got %v", got)
+	}
+}
+
+type jsonByValue struct {
+	Hidden int `json:"hidden"`
+}
+
+func (jsonByValue) MarshalJSON() ([]byte, error) { return []byte(`[1]`), nil }
+
+type jsonByPointer struct {
+	N int `json:"n"`
+}
+
+func (*jsonByPointer) MarshalJSON() ([]byte, error) { return []byte(`"n"`), nil }
+
+type textLevel int
+
+func (textLevel) MarshalText() ([]byte, error) { return []byte("high"), nil }
+
+// redactedIn hides its fields when it is logged, but is read field by field.
+type redactedIn struct {
+	Password string `json:"password" form:"password"`
+}
+
+func (redactedIn) MarshalJSON() ([]byte, error) { return []byte(`"***"`), nil }
+
+// customIn reads and writes a form of its own.
+type customIn struct{ raw string }
+
+func (customIn) MarshalJSON() ([]byte, error)  { return []byte(`"x"`), nil }
+func (c *customIn) UnmarshalJSON(b []byte) error { c.raw = string(b); return nil }
+
+// schemaJSON renders a schema the way the document does.
+func schemaJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestSwagger_CustomEncodings(t *testing.T) {
+	type embedsTime struct {
+		time.Time
+		Extra string `json:"extra"`
+	}
+	const dateTime, text, anything = `{"format":"date-time","type":"string"}`, `{"type":"string"}`, `{}`
+	type res struct {
+		At       time.Time        `json:"at"`
+		AtPtr    *time.Time       `json:"at_ptr"`
+		Times    []time.Time      `json:"times"`
+		Required time.Time        `json:"required" validate:"required"`
+		Embeds   embedsTime       `json:"embeds"`
+		Value    jsonByValue      `json:"value"`
+		Raw      json.RawMessage  `json:"raw"`
+		IP       netip.Addr       `json:"ip"`
+		Level    textLevel        `json:"level"`
+		Levels   []*textLevel     `json:"levels"`
+		Ptr      *jsonByPointer   `json:"ptr"`
+		Elems    []jsonByPointer  `json:"elems"`
+		Plain    jsonByPointer    `json:"plain"`
+	}
+	app := New().WithSwagger("t", "1")
+	app.GET("/", Handle(func(*Context, struct{}) (res, error) { return res{}, nil }))
+	app.GET("/time", Handle(func(*Context, struct{}) (time.Time, error) { return time.Time{}, nil }))
+	spec := fetchOpenAPISpec(t, app)
+	props, _ := dig(spec, "components", "schemas", "res", "properties").(map[string]any)
+	for name, want := range map[string]string{
+		"at": dateTime, "at_ptr": dateTime, "times": `{"items":` + dateTime + `,"type":"array"}`,
+		"required": `{"description":"Validation: required","format":"date-time","type":"string"}`,
+		"embeds":   anything, "value": anything, "raw": anything,
+		"ip": text, "level": text, "levels": `{"items":` + text + `,"type":"array"}`,
+		// encoding/json calls a pointer method only where it can take the address.
+		"ptr": anything, "elems": `{"items":{},"type":"array"}`,
+		"plain": `{"$ref":"#/components/schemas/jsonByPointer"}`,
+	} {
+		if got := schemaJSON(t, props[name]); got != want {
+			t.Errorf("%s: got %s, want %s", name, got, want)
+		}
+	}
+	if got := schemaJSON(t, dig(spec, "paths", "/time", "get", "responses", "200", "content", "application/json", "schema")); got != dateTime {
+		t.Errorf("result: %s", got)
+	}
+}
+
+// Parameters and forms are bound by Gin, which ignores MarshalJSON and
+// MarshalText but does parse times.
+func TestSwagger_CustomEncodingsInParameters(t *testing.T) {
+	type query struct {
+		Level  textLevel   `form:"level"`
+		Levels []textLevel `form:"levels"`
+		Since  time.Time   `form:"since"`
+		Day    *time.Time  `form:"day" time_format:"2006-01-02"`
+		Days   []time.Time `form:"days"`
+	}
+	app := New().WithSwagger("t", "1")
+	app.POST("/", Handle(func(*Context, query) (any, error) { return nil, nil }))
+	spec := fetchOpenAPISpec(t, app)
+	want := map[string]string{
+		"level":  `{"format":"int64","type":"integer"}`,
+		"levels": `{"items":{"format":"int64","type":"integer"},"type":"array"}`,
+		"since":  `{"format":"date-time","type":"string"}`,
+		"day":    `{"type":"string"}`,
+		"days":   `{"items":{"format":"date-time","type":"string"},"type":"array"}`,
+	}
+	params, _ := dig(spec, "paths", "/", "post", "parameters").([]any)
+	if len(params) != len(want) {
+		t.Fatalf("parameters: %v", params)
+	}
+	for _, p := range params {
+		name := dig(p, "name").(string)
+		if got := schemaJSON(t, dig(p, "schema")); got != want[name] {
+			t.Errorf("parameter %s: got %s, want %s", name, got, want[name])
+		}
+		if got := schemaJSON(t, dig(spec, "components", "schemas", "query", "properties", name)); got != want[name] {
+			t.Errorf("form field %s: got %s, want %s", name, got, want[name])
+		}
+	}
+}
+
+// A request body is described by how it is read, not by how it is written.
+func TestSwagger_CustomEncodingsInRequests(t *testing.T) {
+	app := New().WithSwagger("t", "1")
+	app.POST("/redacted", Handle(func(*Context, redactedIn) (any, error) { return nil, nil }))
+	app.POST("/custom", Handle(func(*Context, customIn) (any, error) { return nil, nil }))
+	app.POST("/any", Handle(func(*Context, any) (any, error) { return nil, nil }))
+	spec := fetchOpenAPISpec(t, app)
+	schema := func(path, ct string) string {
+		return schemaJSON(t, dig(spec, "paths", path, "post", "requestBody", "content", ct, "schema"))
+	}
+	for _, ct := range []string{"application/json", gin.MIMEPOSTForm} {
+		if got := schema("/redacted", ct); got != `{"$ref":"#/components/schemas/redactedIn"}` {
+			t.Errorf("redacted, %s: %s", ct, got)
+		}
+	}
+	if got := schema("/custom", "application/json"); got != `{}` {
+		t.Errorf("custom: %s", got)
+	}
+	if got := schema("/any", "application/json"); got != `{"type":"object"}` {
+		t.Errorf("any: %s", got)
 	}
 }

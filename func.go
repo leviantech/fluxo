@@ -85,10 +85,12 @@ func (f *Func[In, Out]) Call(ctx context.Context, in In) (Out, error) {
 func Serve[In, Out any](f *Func[In, Out]) gin.HandlerFunc {
 	var inZero In
 	var outZero Out
-	inType := reflect.TypeOf(inZero)
-	outType := reflect.TypeOf(outZero)
+	types := newHandlerTypes(reflect.TypeOf(inZero), reflect.TypeOf(outZero))
 
 	handler := func(ctx *gin.Context) {
+		if types.asked(ctx) {
+			return
+		}
 		in, err := bindRequest[In](ctx, settingsOf(ctx).strictJSON)
 		if err != nil {
 			respondError(ctx, err)
@@ -104,8 +106,6 @@ func Serve[In, Out any](f *Func[In, Out]) gin.HandlerFunc {
 		respond(ctx, out)
 	}
 
-	for _, ct := range detectContentTypes(inType) {
-		registerHandlerTypes(handler, inType, outType, ct)
-	}
+	registerTypedHandler(handler)
 	return handler
 }

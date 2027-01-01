@@ -3,20 +3,25 @@
 package fluxo
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gin-gonic/gin/binding"
@@ -162,6 +167,98 @@ func TestStatus_SetByHandler(t *testing.T) {
 	}
 }
 
+// unencodable cannot be turned into JSON.
+var unencodable = map[string]any{"secret": func() {}}
+
+func TestEncoding_FailureIsAnInternalError(t *testing.T) {
+	log := captureLog(t)
+	app := New()
+	app.GET("/handle/:id", Handle(func(c *Context, _ struct{}) (any, error) {
+		c.Status(http.StatusCreated)
+		return unencodable, nil
+	}))
+	app.GET("/serve", Serve(Define("f", "d", func(context.Context, struct{}) (any, error) { return unencodable, nil })))
+	for _, target := range []string{"/handle/1", "/serve"} {
+		log.Reset()
+		expect(t, call{method: "GET", target: target}.do(app), 500, `{"error":"Internal server error"}`)
+		if got := log.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "unsupported type") {
+			t.Fatalf("%s: log: %s", target, got)
+		}
+	}
+}
+
+func TestEncoding_FailureReachesTheErrorHandler(t *testing.T) {
+	app := New().WithErrorHandler(func(_ *Context, err error) (int, any) {
+		var typeErr *json.UnsupportedTypeError
+		if !errors.As(err, &typeErr) {
+			t.Errorf("got %v", err)
+		}
+		return 503, nil
+	})
+	app.Use(func(c *gin.Context) {
+		c.Next()
+		if len(c.Errors) > 0 { // a common way to answer errors in Gin
+			c.String(500, "second answer")
+		}
+	})
+	app.GET("/", Handle(func(*Context, struct{}) (any, error) { return unencodable, nil }))
+	w := call{method: "GET", target: "/"}.do(app)
+	expect(t, w, 503, "")
+	if ct := w.Header().Get("Content-Type"); ct != "" {
+		t.Fatalf("Content-Type %q on an empty body", ct)
+	}
+}
+
+func TestEncoding_ErrorBodyFailure(t *testing.T) {
+	log := captureLog(t)
+	calls := 0
+	app := New().WithErrorHandler(func(*Context, error) (int, any) { calls++; return 401, unencodable })
+	app.GET("/error", Handle(func(*Context, struct{}) (any, error) { return nil, errors.New("x") }))
+	app.GET("/result", Handle(func(*Context, struct{}) (any, error) { return unencodable, nil }))
+	app.GET("/events", HandleSSE(func(*Context, struct{}, *SSEStream) error { return errors.New("x") }))
+	for target, want := range map[string]struct {
+		status int
+		body   string
+	}{
+		"/error":  {500, `{"error":"Internal server error"}`},
+		"/result": {500, `{"error":"Internal server error"}`},
+		"/events": {200, "event: error\ndata: {\"message\":\"Internal server error\"}\n\n"},
+	} {
+		calls = 0
+		log.Reset()
+		expect(t, call{method: "GET", target: target}.do(app), want.status, want.body)
+		if calls != 1 || !strings.Contains(log.String(), "unsupported type") {
+			t.Fatalf("%s: %d calls, log: %s", target, calls, log)
+		}
+	}
+}
+
+// A status without a body never encodes the result.
+func TestEncoding_NoBodyNoFailure(t *testing.T) {
+	app := New()
+	app.DELETE("/", Handle(func(c *Context, _ struct{}) (any, error) { c.Status(204); return unencodable, nil }))
+	expect(t, call{method: "DELETE", target: "/"}.do(app), 204, "")
+}
+
+// A lost connection is not an encoding failure: the response has started.
+func TestEncoding_WriteFailureIsNotAnswered(t *testing.T) {
+	log := captureLog(t)
+	app := New().WithErrorHandler(func(_ *Context, err error) (int, any) {
+		t.Errorf("error handler called with %v", err)
+		return 500, nil
+	})
+	app.GET("/", Handle(echoName))
+	w := brokenWriter{httptest.NewRecorder()}
+	app.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != 200 || log.Len() != 0 {
+		t.Fatalf("status %d, log: %s", w.Code, log)
+	}
+}
+
+type brokenWriter struct{ *httptest.ResponseRecorder }
+
+func (brokenWriter) Write([]byte) (int, error) { return 0, errors.New("connection reset") }
+
 // --- body ---
 
 func TestBody_TrailingData(t *testing.T) {
@@ -298,6 +395,89 @@ func TestBody_MaxBytes(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 413 || !resp.Close {
 		t.Fatalf("status %d, close %v", resp.StatusCode, resp.Close)
+	}
+}
+
+// rawStatus sends only the head of a request and returns the status line of
+// the answer, or an error when the server waits for the body.
+func rawStatus(t *testing.T, h http.Handler, head string) (string, error) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close() // before srv.Close, which waits for it
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(conn, head); err != nil {
+		t.Fatal(err)
+	}
+	return bufio.NewReader(conn).ReadString('\n')
+}
+
+// A response that does not need the body must not wait for it.
+func TestBody_MaxBytesAnswersBeforeTheBody(t *testing.T) {
+	app := New().WithMaxBodyBytes(1000)
+	app.POST("/", Middleware(func(*Context, struct{}) error { return Unauthorized("no") }), Handle(echoName))
+	for name, head := range map[string]string{
+		"expect 100-continue":  "Expect: 100-continue\r\nContent-Length: 7\r\n\r\n",
+		"large announced body": "Content-Length: 1000000\r\n\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			line, err := rawStatus(t, app, "POST / HTTP/1.1\r\nHost: x\r\n"+head)
+			if err != nil || line != "HTTP/1.1 401 Unauthorized\r\n" {
+				t.Fatalf("got %q, %v", line, err)
+			}
+		})
+	}
+}
+
+// A handler that does read the body still gets it, after 100 Continue.
+func TestBody_MaxBytesExpectContinue(t *testing.T) {
+	app := New().WithMaxBodyBytes(1000)
+	app.POST("/", Handle(echoName))
+	line, err := rawStatus(t, app, "POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 7\r\n\r\n")
+	if err != nil || line != "HTTP/1.1 100 Continue\r\n" {
+		t.Fatalf("got %q, %v", line, err)
+	}
+}
+
+// net/http removes the temporary files of a parsed form, which it looks for on
+// the request it created.
+func TestBody_MaxBytesRemovesUploadedFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir)
+	countFiles := func() int {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+	during := 0
+	app := New().WithMaxBodyBytes(1 << 20)
+	app.POST("/", func(c *gin.Context) {
+		if err := c.Request.ParseMultipartForm(1); err != nil {
+			t.Error(err)
+		}
+		during = countFiles()
+	})
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, _ := mw.CreateFormFile("file", "a.txt")
+	_, _ = part.Write(bytes.Repeat([]byte("a"), 1000))
+	_ = mw.Close()
+	srv := httptest.NewServer(app)
+	resp, err := http.Post(srv.URL, mw.FormDataContentType(), &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	srv.Close() // waits until the request is finished
+	if during == 0 || countFiles() != 0 {
+		t.Fatalf("%d files during the request, %d after it", during, countFiles())
 	}
 }
 

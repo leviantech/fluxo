@@ -97,10 +97,11 @@ func newBindError(source BindSource, err error) *BindError {
 
 // ErrorHandler turns an error into the status and the JSON body of the
 // response; a nil body sends the status alone. The error is a *BindError when
-// the request could not be read, and otherwise what the handler returned; use
-// errors.As, since it may be wrapped. After an event stream has started the
-// status is ignored and the body is the data of an "error" event, null when
-// the body is nil.
+// the request could not be read, and otherwise what the handler returned or
+// why its result could not be encoded as JSON; use errors.As, since it may be
+// wrapped. After an event stream has started the status is ignored and the
+// body is the data of an "error" event, null when the body is nil. A body that
+// cannot be encoded is logged and replaced by that of an unknown error.
 //
 // The handler replaces DefaultErrorHandler entirely, including its logging.
 type ErrorHandler func(ctx *Context, err error) (status int, body any)
@@ -118,7 +119,7 @@ func DefaultErrorHandler(ctx *Context, err error) (int, any) {
 		return httpErr.Status, httpErr
 	}
 	logError(ctx.Context, "fluxo: request failed", err)
-	return http.StatusInternalServerError, gin.H{"error": "Internal server error"}
+	return http.StatusInternalServerError, internalErrorBody()
 }
 
 // asHTTPError finds an HTTPError, by value or by pointer, in err's chain.
@@ -162,12 +163,36 @@ func respondError(c *gin.Context, err error) {
 		c.Writer.WriteHeaderNow()
 		return
 	}
+	if err := writeJSON(c, status, body); err != nil {
+		logError(c, "fluxo: error response could not be encoded", err)
+		c.JSON(http.StatusInternalServerError, internalErrorBody())
+	}
+}
+
+func internalErrorBody() gin.H { return gin.H{"error": "Internal server error"} }
+
+// writeJSON sends body. An error means that it cannot be encoded and that
+// nothing has been sent.
+func writeJSON(c *gin.Context, status int, body any) error {
+	_, typed := c.Writer.Header()["Content-Type"]
+	failures := len(c.Errors)
 	c.JSON(status, body)
+	if len(c.Errors) == failures || c.Writer.Written() {
+		return nil
+	}
+	// Undo what Gin left behind: the caller answers this error.
+	err := c.Errors[failures].Err
+	c.Errors = c.Errors[:failures]
+	if !typed {
+		c.Writer.Header().Del("Content-Type")
+	}
+	return err
 }
 
 // respond sends res with the status set by the handler, 200 by default. A
 // handler that has written its own response is left alone, and a redirect,
-// which Gin only writes a body for on GET, is sent without res.
+// which Gin only writes a body for on GET, is sent without res. A res that
+// cannot be encoded is an error like one the handler returned.
 func respond(c *gin.Context, res any) {
 	if c.Writer.Written() {
 		return
@@ -177,5 +202,7 @@ func respond(c *gin.Context, res any) {
 		c.Writer.WriteHeaderNow()
 		return
 	}
-	c.JSON(status, res)
+	if err := writeJSON(c, status, res); err != nil {
+		respondError(c, fmt.Errorf("encoding the response: %w", err))
+	}
 }
